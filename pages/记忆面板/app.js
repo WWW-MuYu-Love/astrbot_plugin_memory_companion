@@ -392,17 +392,60 @@ function isCsrfRequiredError(error, data) {
   return false;
 }
 
+// 只读接口在途去重 + 3 秒短缓存：切视图时同一批卡片重复打后端会排队卡加载。
+// 写操作清空缓存，避免看到改完的旧数据。带 signal 的调用共享在途请求，
+// 返回前复查 aborted，取消语义不变。
+const READ_CACHE_TTL_MS = 3000;
+const READ_CACHE_PATHS = [
+  "/stats", "/buckets", "/core-memory", "/memories", "/bots", "/logs",
+  "/capabilities/", "/coordination/", "/companion/personal-memory",
+  "/maintenance/summary_status", "/context/config", "/ui-preferences",
+];
+const readCache = new Map();
+
+function isReadCacheable(path) {
+  const route = String(path || "").split("?")[0];
+  return READ_CACHE_PATHS.some((prefix) => route === prefix || route.startsWith(prefix));
+}
+
 async function apiGet(path, options) {
-  return apiRequest(path, Object.assign({ method: "GET" }, options || {}));
+  const signal = (options && options.signal) || activeScopedRequestSignal || undefined;
+  if (signal && signal.aborted) throw makeAbortError();
+  if (!isReadCacheable(path)) {
+    return apiRequest(path, Object.assign({ method: "GET" }, options || {}));
+  }
+  const key = String(path);
+  const now = Date.now();
+  const hit = readCache.get(key);
+  if (hit && hit.expiresAt > now) {
+    const data = await hit.promise;
+    if (signal && signal.aborted) throw makeAbortError();
+    return data;
+  }
+  const promise = apiRequest(path, Object.assign({}, options || {}, { method: "GET", signal: null }));
+  readCache.set(key, { promise, expiresAt: now + READ_CACHE_TTL_MS });
+  try {
+    const data = await promise;
+    if (signal && signal.aborted) throw makeAbortError();
+    return data;
+  } catch (error) {
+    if (readCache.get(key) && readCache.get(key).promise === promise) readCache.delete(key);
+    throw error;
+  }
 }
 
 async function apiPost(path, payload, options) {
-  return apiRequest(path, Object.assign({ method: "POST", body: payload || {} }, options || {}));
+  readCache.clear();
+  try {
+    return await apiRequest(path, Object.assign({ method: "POST", body: payload || {} }, options || {}));
+  } finally {
+    readCache.clear();
+  }
 }
 
 async function apiRequest(path, options) {
   options = options || {};
-  const signal = options.signal || activeScopedRequestSignal || undefined;
+  const signal = options.signal === null ? undefined : options.signal || activeScopedRequestSignal || undefined;
   const method = (options.method || "GET").toUpperCase();
   const timeoutMs =
     options.timeoutMs !== undefined
@@ -3139,7 +3182,7 @@ defineView("overview", {
         const meta = SCOPE_META[scope] || { label: scope || "未分类", tone: "" };
         return (
           '<button class="row" type="button" data-goto="inspect" data-scope="' + esc(scope) + '" data-target="' + esc(compact(bucket.target_id)) + '">' +
-          '<div class="row-main"><div class="row-title">' + esc(compact(bucket.label) || compact(bucket.target_name) || compact(bucket.target_id) || "未命名窗口") + "</div>" +
+          '<div class="row-main"><div class="row-title">' + esc(compact(bucket.display_name) || compact(bucket.label) || compact(bucket.target_name) || compact(bucket.target_id) || "未命名窗口") + "</div>" +
           '<div class="row-sub">' + esc(compact(bucket.sample_session_id) || compact(bucket.target_id) || "-") + "</div></div>" +
           '<div class="row-meta">' + badge(meta.label, meta.tone) + badge(fmtInt(bucket.memory_count) + " 条") + "</div></button>"
         );
@@ -3693,7 +3736,7 @@ defineView("navigate", {
         const meta = SCOPE_META[scope] || { label: scope || "未分类", tone: "" };
         return (
           '<button class="row" type="button" data-goto="inspect" data-scope="' + esc(scope) + '" data-target="' + esc(compact(bucket.target_id)) + '">' +
-          '<div class="row-main"><div class="row-title">' + esc(compact(bucket.label) || compact(bucket.target_name) || compact(bucket.target_id) || "未命名窗口") + "</div>" +
+          '<div class="row-main"><div class="row-title">' + esc(compact(bucket.display_name) || compact(bucket.label) || compact(bucket.target_name) || compact(bucket.target_id) || "未命名窗口") + "</div>" +
           '<div class="row-sub">' + esc(compact(bucket.target_kind) || "window") + " · " + esc(compact(bucket.sample_session_id) || "-") + "</div></div>" +
           '<div class="row-meta">' + badge(meta.label, meta.tone) + badge(fmtInt(bucket.memory_count) + " 条") + "</div></button>"
         );

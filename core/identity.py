@@ -338,6 +338,15 @@ _SYNTHETIC_SESSION_PLATFORMS = frozenset(
 )
 
 
+def _group_target_from_tail(tail: str) -> str:
+    # NapCat/aiocqhttp 群会话尾部是复合格式 <发送者ID>_<群号>，窗口目标只能是群号；
+    # 否则同一群按发送者拆桶、群名按裸群号也查不到。非纯数字下划线 ID 原样保留。
+    head, sep, last = tail.rpartition("_")
+    if sep and head.isdigit() and last.isdigit():
+        return last
+    return tail
+
+
 def parse_scope_from_session(session_id: str) -> tuple[str, str]:
     normalized = session_id.lower()
     if normalized.startswith("private_companion_v2:proactive:"):
@@ -346,9 +355,11 @@ def parse_scope_from_session(session_id: str) -> tuple[str, str]:
             return "private", target
         return "unknown", ""
     if ":groupmessage:" in normalized:
-        return "group", _tail_after_token(session_id, normalized, ":groupmessage:")
+        return "group", _group_target_from_tail(
+            _tail_after_token(session_id, normalized, ":groupmessage:")
+        )
     if ":group:" in normalized:
-        return "group", session_id.rsplit(":", 1)[-1]
+        return "group", _group_target_from_tail(session_id.rsplit(":", 1)[-1])
     if ":friendmessage:" in normalized:
         return "private", _tail_after_token(session_id, normalized, ":friendmessage:")
     if ":privatemessage:" in normalized:
