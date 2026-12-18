@@ -12789,13 +12789,14 @@ const batchesView = (fixedTab, viewId) => {
         }, minMs === undefined ? 3000 : minMs);
       };
       const bulkRelease = async (mode, label) => {
-        const info = await apiTry(() => apiGet("/maintenance/summary_batches?state=quarantined&limit=1&offset=0"), { total: 0 });
-        const totalToRelease = int(info.total);
+        // 直接用列表已知的总数，不再先发一个 GET：那一步挂住时遮罩只会
+        // 显示「全部放弃…」且没有任何进度，看起来像死了。
+        const totalToRelease = Math.max(0, int(total));
         let done = 0;
         let guard = 0;
-        while (guard < 500) {
+        setBusyText(label + " 0 / " + totalToRelease);
+        while (guard < 500 && (totalToRelease === 0 || done < totalToRelease)) {
           guard += 1;
-          setBusyText(label + " " + done + " / " + totalToRelease);
           const result = await apiPost("/maintenance/release_summary_batches", { all: true, mode, limit: 10 });
           const payload = result && typeof result === "object"
             ? (result.data && typeof result.data === "object" ? result.data : result)
@@ -12803,6 +12804,7 @@ const batchesView = (fixedTab, viewId) => {
           const released = int(payload.released);
           if (released <= 0) break;
           done += released;
+          setBusyText(label + " " + done + " / " + totalToRelease);
         }
         setBusyText(label + " " + done + " / " + totalToRelease + " · 完成");
         return { data: { released: done, total: totalToRelease } };
