@@ -4402,12 +4402,55 @@ class PluginPageApi:
                     touch_trends.append({
                         "session_key": key,
                         "session_label": " / ".join(part for part in identity_parts if part) or key,
+                        "display_name": "",
+                        "member_display_name": "",
+                        "scope": clean_text(identity.get("scope"), 40),
+                        "_platform": clean_text(identity.get("platform"), 80),
+                        "_target_id": clean_text(identity.get("target_id"), 200),
+                        "_member_id": member_id,
                         "trend_band": trend_band,
                         "touch_count": state.get("touch_count", 0),
                         "legacy_context": clean_text(state.get("phase"), 40),
                         "updated_at": state.get("updated_at", ""),
                     })
             touch_trends.sort(key=lambda item: item.get("updated_at", ""), reverse=True)
+            touch_trends = touch_trends[:20]
+            # Resolve human-readable names so the panel shows 群名/昵称
+            # instead of raw QQ/group numbers from the identity tuple.
+            store = getattr(service, "store", None)
+            resolver = getattr(store, "resolve_identity_display_name", None)
+            if callable(resolver) and touch_trends:
+                async def _resolve_name(kind: str, entity_id: str, platform: str) -> str:
+                    if not entity_id:
+                        return ""
+                    try:
+                        return clean_text(
+                            await resolver(kind, entity_id, platform=platform), 120
+                        )
+                    except Exception:
+                        return ""
+
+                name_jobs = []
+                for item in touch_trends:
+                    kind = "group" if item["scope"] == "group" else "user"
+                    name_jobs.append(_resolve_name(kind, item["_target_id"], item["_platform"]))
+                    name_jobs.append(_resolve_name("user", item["_member_id"], item["_platform"]))
+                resolved_names = await asyncio.gather(*name_jobs)
+                for index, item in enumerate(touch_trends):
+                    item["display_name"] = resolved_names[index * 2]
+                    item["member_display_name"] = resolved_names[index * 2 + 1]
+            for item in touch_trends:
+                display_name = item["display_name"]
+                member_name = item["member_display_name"]
+                if display_name:
+                    scope_label = "群聊" if item["scope"] == "group" else "私聊" if item["scope"] == "private" else ""
+                    label = f"{scope_label} · {display_name}" if scope_label else display_name
+                    if member_name and member_name != display_name:
+                        label = f"{label}（{member_name}）"
+                    item["session_label"] = label
+                item.pop("_platform", None)
+                item.pop("_target_id", None)
+                item.pop("_member_id", None)
             memory_touch_events: list[dict[str, Any]] = []
             event_queue = getattr(service, "_emotional_event_queue", None)
             if isinstance(event_queue, dict):
@@ -5361,6 +5404,7 @@ class PluginPageApi:
             "scope": clean_text(metadata.get("core_scope"), 24) or "global",
             "target_id": clean_text(metadata.get("target_id"), 160),
             "target_name": clean_text(getattr(record.subject, "name", ""), 80),
+            "display_name": "",
             "bot_id": "" if owner_bot_id == "self" else owner_bot_id,
             "persona_id": clean_text(metadata.get("persona_id"), 120),
             "platform": clean_text(record.platform, 80),
@@ -5382,6 +5426,30 @@ class PluginPageApi:
             blocks = [block for block in blocks if block["scope"] == scope]
         if target_id:
             blocks = [block for block in blocks if block["target_id"] == target_id]
+        # Resolve 群名/昵称 so auto labels like 长期记忆·群聊·qq·<hash>
+        # can be shown with a human-readable name instead of the hash.
+        store = getattr(self.plugin.service, "store", None)
+        resolver = getattr(store, "resolve_identity_display_name", None)
+        if callable(resolver) and blocks:
+            async def _resolve_block_name(block: dict[str, Any]) -> str:
+                target = clean_text(block.get("target_id"), 160)
+                if not target or block.get("scope") not in {"private", "group"}:
+                    return clean_text(block.get("target_name"), 80)
+                kind = "group" if block["scope"] == "group" else "user"
+                try:
+                    resolved = clean_text(
+                        await resolver(kind, target, platform=clean_text(block.get("platform"), 80)),
+                        120,
+                    )
+                except Exception:
+                    resolved = ""
+                return resolved or clean_text(block.get("target_name"), 80)
+
+            for block, display_name in zip(
+                blocks, await asyncio.gather(*(_resolve_block_name(block) for block in blocks))
+            ):
+                if display_name and display_name != block["target_id"]:
+                    block["display_name"] = display_name
         return self._ok({"blocks": blocks})
 
     async def core_memory_upsert(self):

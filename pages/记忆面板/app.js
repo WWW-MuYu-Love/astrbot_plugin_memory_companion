@@ -3029,6 +3029,17 @@ function bindSummaryRecoveryCard(node, onReload) {
   });
 }
 
+function coreBlockDisplayTitle(block) {
+  const label = compact(block && block.label);
+  const displayName = compact(block && block.display_name) || compact(block && block.target_name);
+  const isAutoLabel = /^长期记忆[·・]/.test(label) || /(^|[·・])qq[·・][0-9a-fA-F]{6,}/.test(label);
+  const scopeLabel = block && block.scope === "group" ? "群聊" : block && block.scope === "private" ? "私聊" : "";
+  if (displayName && (isAutoLabel || !label)) {
+    return "长期记忆" + (scopeLabel ? " · " + scopeLabel : "") + " · " + displayName;
+  }
+  return label || displayName || "未命名块";
+}
+
 function renderCinemaOverview(data) {
   const stats = data.stats || {};
   const memories = Array.isArray(data.memories) ? data.memories : [];
@@ -3036,7 +3047,7 @@ function renderCinemaOverview(data) {
     id: block.id,
     scope: "core",
     memory_type: block.kind || "fact",
-    canonical_summary: block.label || "核心记忆",
+    canonical_summary: coreBlockDisplayTitle(block),
     content: block.content,
     isCore: true,
   }));
@@ -4782,18 +4793,24 @@ defineView("core", {
     const blocks = data.blocks || [];
     const rows = blocks.length
       ? blocks
-          .map(
-            (block) =>
+          .map((block) => {
+            const label = compact(block.label);
+            const displayName = compact(block.display_name) || compact(block.target_name);
+            const isAutoLabel = /^长期记忆[·・]/.test(label) || /(^|[·・])qq[·・][0-9a-fA-F]{6,}/.test(label);
+            const title = coreBlockDisplayTitle(block);
+            return (
               '<button class="row" type="button" data-core="' + esc(block.id) + '">' +
-              '<div class="row-main"><div class="row-title">' + esc(compact(block.label) || "未命名块") + "</div>" +
+              '<div class="row-main"><div class="row-title">' + esc(title) + "</div>" +
               '<div class="row-sub">' + esc(clip(compact(block.content), 84)) + "</div></div>" +
               '<div class="row-meta">' +
                 badge(CORE_KINDS[compact(block.kind)] || compact(block.kind) || "事实", "gold") +
                 badge(CORE_SCOPES[compact(block.scope)] || compact(block.scope) || "全局", "fact") +
+                (displayName && !isAutoLabel ? badge(displayName, "accent") : "") +
                 badge("P" + int(block.priority), "accent") +
                 (block.enabled ? "" : badge("已停用", "warn")) +
               "</div></button>"
-          )
+            );
+          })
           .join("")
       : emptyState("还没有核心记忆块", "核心记忆会在每次对话时优先注入，适合放稳定的人设规则与长期事实。");
 
@@ -7612,9 +7629,16 @@ defineView("synergy", {
           .map((item) => {
             const tone = item.trend_band === "rising" ? "ok" : item.trend_band === "cooling" ? "warn" : "";
             const bandLabel = item.trend_band === "rising" ? "升温" : item.trend_band === "cooling" ? "降温" : "平稳";
+            const displayName = compact(item.display_name);
+            const memberName = compact(item.member_display_name);
+            const scopeLabel = item.scope === "group" ? "群聊" : item.scope === "private" ? "私聊" : "";
+            const trendTitle = displayName
+              ? (scopeLabel ? scopeLabel + " · " : "") + displayName +
+                (memberName && memberName !== displayName ? "（" + memberName + "）" : "")
+              : compact(item.session_label);
             return (
               '<button class="row" type="button" style="cursor:default">' +
-              '<div class="row-main"><div class="row-title">' + esc(clip(compact(item.session_label), 46)) + "</div>" +
+              '<div class="row-main"><div class="row-title">' + esc(clip(trendTitle, 46)) + "</div>" +
               '<div class="row-sub">' + esc(legacyLabels[compact(item.legacy_context)] || compact(item.legacy_context) || "未定阶段") +
               " · 触动 " + int(item.touch_count) + " 次</div></div>" +
               '<div class="row-meta">' + badge(bandLabel, tone) + badge(fmtTime(item.updated_at)) + "</div></button>"
