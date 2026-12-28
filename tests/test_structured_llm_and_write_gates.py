@@ -151,11 +151,15 @@ class StructuredSchemasTests(unittest.TestCase):
         self.assertEqual(get_boolean_gate_schema("needs_recall"), get_recall_worthiness_schema())
         self.assertIsNot(get_boolean_gate_schema("needs_recall"), get_recall_worthiness_schema())
 
-        # Conditional fields for the 4 summarizer variants
+        # Conditional fields for the unified summarizer schemas:
+        # memory_feedback stays present in both False/True variants so the L1
+        # schema stays byte-identical across consecutive batches for KV caching.
         self.assertIn("interaction_events", get_summarizer_schema(False, False)["properties"])
         self.assertNotIn("participants", get_summarizer_schema(False, False)["properties"])
-        self.assertNotIn("memory_feedback", get_summarizer_schema(False, False)["properties"])
+        self.assertIn("memory_feedback", get_summarizer_schema(False, False)["properties"])
         self.assertIn("memory_feedback", get_summarizer_schema(False, True)["properties"])
+        self.assertEqual(get_summarizer_schema(False, False), get_summarizer_schema(False, True))
+        self.assertEqual(get_summarizer_schema(True, False), get_summarizer_schema(True, True))
         self.assertIn("participants", get_summarizer_schema(True, False)["properties"])
         self.assertIn("bot_self_facts", get_summarizer_schema(True, False)["properties"])
         self.assertNotIn("interaction_events", get_summarizer_schema(True, False)["properties"])
@@ -435,8 +439,9 @@ class StructuredLlmLayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(resp_p.captured_payloads))
         seen_resp = resp_p.captured_payloads[0]
         self.assertEqual("json_schema", seen_resp["text"]["format"]["type"])
-        self.assertEqual({"effort": "none"}, seen_resp["reasoning"])
-        self.assertEqual(32, seen_resp["max_output_tokens"])
+        # Default inherits provider thinking and omits artificial tiny max_output_tokens
+        self.assertNotIn("reasoning", seen_resp)
+        self.assertNotIn("max_output_tokens", seen_resp)
 
     async def test_truncation_and_refusal_guard_before_json_parse(self) -> None:
         cache = StructuredCapabilityCache()

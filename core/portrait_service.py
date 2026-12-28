@@ -66,8 +66,8 @@ class PortraitService:
                 platform=platform,
                 bot_id=clean_text(ctx.bot_id, 120),
                 limit=8,
-                scope="private",
-                group_id="",
+                scope=ctx.scope if ctx.scope in {"private", "group"} else "private",
+                group_id=clean_text(ctx.group_id, 120) if ctx.scope == "group" else "",
                 hide_pending=True,
                 include_raw_events=False,
                 persona_id=clean_text(getattr(ctx, "persona_id", ""), 96),
@@ -99,7 +99,9 @@ class PortraitService:
         to build from, and the caller skips gracefully instead of leaving dead code
         behind a property nobody writes.
         """
-        if ctx is None or ctx.scope != "private":
+        if ctx is None or ctx.scope not in {"private", "group"}:
+            return None
+        if ctx.scope == "group" and not clean_text(ctx.group_id, 120):
             return None
         platform = clean_text(ctx.platform, 40).lower()
         user_id = clean_text(ctx.user_id, 120)
@@ -118,9 +120,18 @@ class PortraitService:
         except Exception:
             return None
         if not isinstance(profile, dict) or not profile:
-            return None
+            if ctx.scope != "group":
+                return None
+            # A group sender may not have a group-scoped identity relation yet.
+            # Build a minimal self-built profile so the group can still learn
+            # their own stable facts without borrowing private profile data.
+            profile = {}
         persona = clean_text(ctx.persona_id, 80)
-        subject_namespace = "private" if not persona else f"private:persona:{persona}"
+        if ctx.scope == "group":
+            group_scope = f"group:{platform}:{clean_text(ctx.group_id, 120)}"
+            subject_namespace = group_scope if not persona else f"{group_scope}:persona:{persona}"
+        else:
+            subject_namespace = "private" if not persona else f"private:persona:{persona}"
         identity = {
             "companion_instance_id": f"memory-companion:{clean_text(ctx.bot_id, 80) or platform}",
             "bot_account_id": clean_text(ctx.bot_id, 80) or "self",
@@ -626,3 +637,36 @@ class PortraitService:
 
     async def rollback_legacy_migration(self, *, operation_id: str) -> dict[str, Any]:
         return await self.store.rollback_portrait_migration(operation_id=clean_text(operation_id, 120))
+
+    async def retract_or_supersede_portrait_facts(
+        self,
+        ctx: SessionContext,
+        *,
+        source_memory_ids: list[str] | tuple[str, ...] = (),
+        source_claims: list[str] | tuple[str, ...] = (),
+        reason: str = "fuzzy_correction_retract",
+    ) -> dict[str, Any]:
+        """Retract/supersede active portrait_facts linked to retracted or replaced memories."""
+        clean_ids = [clean_text(mid, 160) for mid in source_memory_ids if clean_text(mid, 160)]
+        clean_claims = [clean_text(c, 180) for c in source_claims if clean_text(c, 180)]
+        if not clean_ids and not clean_claims:
+            return {"ok": True, "code": "portrait_no_retract_target", "retracted": 0, "fact_ids": []}
+        scope = self._scope_for_context(ctx)
+        person_id = ""
+        source_scope = ""
+        if scope:
+            synced = await self.sync_profile_context(legacy_scope=scope, ctx=ctx)
+            if synced.get("ok") and isinstance(synced.get("person_ref"), dict):
+                person_id = clean_text(synced["person_ref"].get("person_id"), 80)
+                source_scope = clean_text(synced.get("source_scope"), 80)
+        if not person_id:
+            person_id = clean_text(getattr(ctx, "subject_person_id", ""), 80)
+        if not person_id:
+            return {"ok": False, "code": "portrait_person_unresolved", "retracted": 0, "fact_ids": []}
+        return await self.store.retract_portrait_facts_by_source_memories(
+            person_id,
+            source_memory_ids=clean_ids,
+            source_claims=clean_claims,
+            source_scope=source_scope,
+            reason=reason,
+        )

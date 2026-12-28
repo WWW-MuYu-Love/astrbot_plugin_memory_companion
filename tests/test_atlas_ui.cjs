@@ -569,7 +569,7 @@ test("atlas-3d.js contains valid GLSL 300 es shaders with Light & Dark dual rend
   assert.ok(src3d.includes("isContextLost"), "atlas-3d.js 必须检测失活的 WebGL2 上下文");
   assert.ok(src3d.includes("console.warn"), "atlas-3d.js 编译或链接异常时应向 console.warn 输出驱动诊断日志");
   assert.ok(atlasJs.includes("function recreateCanvas3D"), "atlas-view.js 必须在重建 3D 时替换画布防止 WEBGL_lose_context 污染二次切入");
-  assert.ok(atlasJs.includes("2.6.16-atlas16") && appJs.includes("2.6.16-atlas16"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
+  assert.ok(atlasJs.includes("2.7.0-atlas18") && appJs.includes("2.7.0-atlas18"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
   assert.ok(!atlasCss.includes("backdrop-filter:"), "atlas.css 不得在实时画布上方叠加 backdrop-filter 导致每帧 GPU 回读模糊卡顿");
   assert.ok(atlasCss.includes(".atlas-graph-banner") && atlasCss.includes("text-overflow: ellipsis"), "移动端图谱提示条必须单行紧凑截断不爆成大圆");
   assert.ok(atlasJs.includes("bakeVectorBase2D") && atlasJs.includes("getGlowSprite"), "2D 画布应具备离屏底图缓存与预烘焙星光精灵批处理");
@@ -599,7 +599,12 @@ test("mobile <=768px HUD stays single-row with collapsible search, glass bottom 
   assert.ok(/\.atlas-bottom-row[\s\S]*?flex-wrap:\s*nowrap/.test(mobileCss), "手机端底栏必须保持单行不溢出裁切");
   assert.ok(mobileCss.includes(".is-mobile-search-open"), "手机端搜索栏应按需展开，默认不遮挡星海");
   assert.ok(mobileCss.includes(".is-mobile-legend-open"), "手机端图例应默认收起并在点击后单行横滑展开");
-  assert.ok(mobileCss.includes("max-height: 52dvh"), "手机端点击星点抽屉应限制 <=52dvh 保留上半屏星空可见");
+  assert.ok(
+    mobileCss.includes("height: 88dvh") &&
+    mobileCss.includes("translate3d(0, var(--atlas-sheet-y, 32dvh), 0)") &&
+    mobileCss.includes("translate3d(0, 100%, 0)"),
+    "手机端点击星点抽屉应采用多档上拉底抽屉（默认 56dvh 预览、可上拉至 88dvh、纯竖直无闪收起）"
+  );
   assert.ok(atlasCss.includes("touch-action: none"), "2D/3D 星图画布必须声明 touch-action: none 保障单指拖动与双指缩放流畅");
 });
 

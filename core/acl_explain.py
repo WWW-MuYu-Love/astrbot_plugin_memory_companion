@@ -12,13 +12,17 @@ directly without duplicating implicit-rule logic in frontend JavaScript.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .identity import canonical_user_id, identity_merge_enabled
 from .models import clean_text
 
 _VALID_SCOPES = frozenset({"private", "group"})
+_BOT_PLACEHOLDER_IDS = frozenset(
+    {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
+)
 
 
 def normalize_acl_mode(mode: Any, *, scope: str = "") -> str:
@@ -207,7 +211,223 @@ def _scope_zh(scope: str) -> str:
     return "群聊" if scope == "group" else "私聊"
 
 
+def _clean_human_actor_ids(
+    actors: Iterable[str] | None,
+    *,
+    bot_ids: Iterable[str] = (),
+    group_id: str = "",
+) -> set[str]:
+    excluded = {clean_text(bid, 160).casefold() for bid in bot_ids if clean_text(bid, 160)}
+    if group_id:
+        excluded.add(clean_text(group_id, 160).casefold())
+    cleaned: set[str] = set()
+    for raw in actors or ():
+        uid = clean_text(raw, 160)
+        folded = uid.casefold()
+        if not uid or folded in _BOT_PLACEHOLDER_IDS or folded in excluded:
+            continue
+        cleaned.add(uid)
+    return cleaned
+
+
+def _speaker_is_solo_actor(speaker_id: str, human_actors: set[str]) -> bool:
+    if not speaker_id or not human_actors:
+        return False
+    if identity_merge_enabled():
+        canon_speaker = canonical_user_id(speaker_id)
+        canon_actors = {canonical_user_id(uid) or uid for uid in human_actors}
+        return bool(canon_speaker) and canon_actors == {canon_speaker}
+    return human_actors == {speaker_id}
+
+
+def audience_block(
+    owner: tuple[str, str] | None,
+    reader: tuple[str, str] | None,
+    speaker: str,
+    actors: Iterable[str],
+    *,
+    allowed: bool,
+    sensitive: bool = False,
+    bot_ids: Iterable[str] = (),
+    is_multi_speaker_summary: bool = False,
+) -> str:
+    """Enforce audience-level privacy when a memory crosses windows.
+
+    Window routes decide whether ``owner -> reader`` is permitted at all; this
+    guard checks whether *this specific memory* may surface for *this speaker*:
+    - Sensitive or restricted memories never cross windows.
+    - Explicitly authorized ``private -> group`` memories are strictly scoped
+      to the private owner speaking in the group.
+    - Cross-group ``group_public`` memories without an explicit ``allow`` rule
+      only follow a single solo human speaker (ignoring Bot-self / group container
+      IDs); multi-speaker summaries and multi-user memories stay blocked as
+      ``other_group_audience`` unless explicitly authorized.
+    """
+    if not owner or not reader or owner == reader:
+        return ""
+    if sensitive:
+        return "cross_window_sensitive"
+    if reader[0] != "group":
+        return ""
+    excluded_bots = {clean_text(b, 160) for b in bot_ids if clean_text(b, 160)}
+    excluded_folded = {b.casefold() for b in excluded_bots}
+    speaker_id = clean_text(speaker, 160)
+    if speaker_id.casefold() in _BOT_PLACEHOLDER_IDS or speaker_id.casefold() in excluded_folded:
+        speaker_id = ""
+    if owner[0] == "private" and allowed and owner[1] != speaker_id:
+        return "group_private_memory_actor_not_current_sender"
+    if owner[0] == "group" and not allowed:
+        if is_multi_speaker_summary:
+            return "other_group_audience"
+        human_actors = _clean_human_actor_ids(
+            actors,
+            bot_ids=excluded_bots,
+            group_id=owner[1],
+        )
+        if not _speaker_is_solo_actor(speaker_id, human_actors):
+            return "other_group_audience"
+    return ""
+
+
 def evaluate_window_access(
+    owner_scope: str,
+    owner_id: str,
+    reader_scope: str,
+    reader_id: str,
+    ctx: AclEvaluationContext,
+    *,
+    speaker_id: str | None = None,
+    actor_id: str = "",
+    actors: Iterable[str] | None = None,
+    sensitive: bool = False,
+    bot_ids: Iterable[str] = (),
+    is_multi_speaker_summary: bool = False,
+) -> WindowAccessVerdict:
+    """Evaluate whether ``reader`` can read long-term memories originating in ``owner``.
+
+    When ``speaker_id`` is omitted, returns the 4-layer window-route verdict used
+    by ``/acl/matrix`` and ``/acl/explain``. When ``speaker_id`` is provided,
+    applies the exact same speaker-participation and audience checks enforced by
+    ``VisibilityPolicy.is_visible`` and ``RetrievalEngine._search_visibility_reason``.
+    """
+    route = _evaluate_window_route(owner_scope, owner_id, reader_scope, reader_id, ctx)
+    o_scope = route.owner_scope
+    o_id = route.owner_id
+    r_scope = route.reader_scope
+    r_id = route.reader_id
+
+    if (
+        (o_scope == r_scope and o_id == r_id)
+        or route.effective_state == "non_recallable"
+        or route.reason_code in {"reader_recall_disabled", "topology_disabled", "acl_denied"}
+    ):
+        return route
+
+    if speaker_id is None:
+        return route
+
+    if sensitive:
+        condition = "敏感或受限内容不会跨窗口召回。"
+        step = AccessDecisionStep(
+            layer=5,
+            title_zh="第 5 层 · 当前发言人与敏感度护栏",
+            passed=False,
+            matched=True,
+            code="cross_window_sensitive",
+            detail_zh=condition,
+        )
+        return replace(
+            route,
+            effective_allowed=False,
+            effective_state="implicit_deny",
+            reason_code="cross_window_sensitive",
+            reason_zh=condition,
+            conditional_note=condition,
+            steps=(*route.steps, step),
+        )
+
+    actor_pool: Iterable[str] = actors if actors is not None else ((actor_id,) if actor_id else ())
+    excluded_bots = {clean_text(b, 160) for b in bot_ids if clean_text(b, 160)}
+    excluded_folded = {b.casefold() for b in excluded_bots}
+    clean_speaker = clean_text(speaker_id, 160)
+    if clean_speaker.casefold() in _BOT_PLACEHOLDER_IDS or clean_speaker.casefold() in excluded_folded:
+        clean_speaker = ""
+    human_actors = _clean_human_actor_ids(
+        actor_pool,
+        bot_ids=excluded_bots,
+        group_id=o_id if o_scope == "group" else "",
+    )
+
+    # Layer 3 parity: non-sensitive group_public memories in which the current
+    # speaker directly participated follow the speaker across groups unless
+    # vetoed by Layer 1 (topology/recall off) or Layer 2 (explicit deny).
+    if (
+        o_scope == "group"
+        and r_scope == "group"
+        and not route.effective_allowed
+        and not is_multi_speaker_summary
+        and _speaker_is_solo_actor(clean_speaker, human_actors)
+    ):
+        note = "当前发言人直接参与了原群的非敏感公开互动，可随人跨群召回（显式拒绝除外）。"
+        step = AccessDecisionStep(
+            layer=5,
+            title_zh="第 5 层 · 当前发言人与敏感度护栏",
+            passed=True,
+            matched=True,
+            code="same_person_other_group",
+            detail_zh=note,
+        )
+        return replace(
+            route,
+            effective_allowed=True,
+            effective_state="implicit_allow",
+            reason_code="same_person_other_group",
+            reason_zh="发言人本人参与的原群公开记忆跨群可见",
+            conditional_note=note,
+            steps=(*route.steps, step),
+        )
+
+    if not route.effective_allowed:
+        return route
+
+    explicit_allowed = route.reason_code == "acl_allowed"
+    blocked = audience_block(
+        (o_scope, o_id),
+        (r_scope, r_id),
+        clean_speaker,
+        human_actors,
+        allowed=explicit_allowed,
+        sensitive=sensitive,
+        bot_ids=excluded_bots,
+        is_multi_speaker_summary=is_multi_speaker_summary,
+    )
+    if not blocked:
+        return route
+
+    if blocked == "group_private_memory_actor_not_current_sender":
+        condition = "已授权的私聊记忆仅限私聊本人发言时作为候选，不会暴露给群内其他成员。"
+    else:
+        condition = "未显式授权跨群互通时，仅当前发言人本人参与过的公开群记忆可跨群召回，他人的原群记忆保持隔离。"
+    step = AccessDecisionStep(
+        layer=5,
+        title_zh="第 5 层 · 当前发言人与敏感度护栏",
+        passed=False,
+        matched=True,
+        code=blocked,
+        detail_zh=condition,
+    )
+    return replace(
+        route,
+        effective_allowed=False,
+        effective_state="implicit_deny",
+        reason_code=blocked,
+        reason_zh=condition,
+        conditional_note=condition,
+        steps=(*route.steps, step),
+    )
+
+
+def _evaluate_window_route(
     owner_scope: str,
     owner_id: str,
     reader_scope: str,
@@ -556,13 +776,20 @@ def evaluate_window_access(
     owner_share = owner_pol["share_mode"]
     reader_read = reader_pol["read_mode"]
     requires_explicit_allow = o_scope == "private" and r_scope == "group"
+    is_group_to_group = o_scope == "group" and r_scope == "group"
     is_private_to_private = o_scope == "private" and r_scope == "private"
     private_to_private_note = (
         "📝 仅共享已生成的长期记忆摘要，不包含对方尚未总结的当天原始聊天记录（timeline）；"
         "建议仅按需授权目标窗口，避免全开导致召回串味。"
     )
+    group_default_note = (
+        "群间默认仅随人可见当前发言人本人的非敏感公开资料；"
+        "如需共享完整群聊摘要或检索其他群友记录，请显式开启「允许跨群共享」。"
+    )
     both_blacklist = owner_share == "blacklist" and reader_read == "blacklist"
-    would_blacklist_allow = both_blacklist and not requires_explicit_allow
+    # Group-to-group explicit ALLOW unlocks full cross-group summaries and peer memories
+    # beyond default solo-speaker recall, so it is never redundant with default blacklist mode.
+    would_blacklist_allow = both_blacklist and not requires_explicit_allow and not is_group_to_group
 
     if explicit_effect == "allow":
         is_redundant = would_blacklist_allow
@@ -570,6 +797,8 @@ def evaluate_window_access(
             cond_note = "🛡️ 隐私护栏生效：仅当私聊本人发言且问题与该记忆直接相关时作为候选，绝不会泄露给群里其他人。"
         elif is_private_to_private:
             cond_note = private_to_private_note
+        elif is_group_to_group:
+            cond_note = "已放行该群的完整公共记忆（含群聊摘要与群友公开记录）；敏感与私聊记忆仍保持隔离。"
         else:
             cond_note = ""
         detail = (
@@ -578,7 +807,10 @@ def evaluate_window_access(
             + (f" {cond_note}" if cond_note else "")
             if is_redundant
             else (
-                "命中显式「允许」规则，放行该方向跨窗读取。"
+                "命中显式「允许」规则，放行该方向跨窗完整公共记忆读取。"
+                + (f" {cond_note}" if cond_note else "")
+                if is_group_to_group
+                else "命中显式「允许」规则，放行该方向跨窗读取。"
                 + (f" {cond_note}" if cond_note else "")
             )
         )
@@ -597,7 +829,12 @@ def evaluate_window_access(
             actions.append({"action": "delete_rule", "label": "清除冗余规则"})
             actions.append({"action": "deny", "label": "改为显式拒绝"})
         else:
-            actions.append({"action": "delete_rule", "label": "撤销允许（恢复默认隔离）"})
+            actions.append(
+                {
+                    "action": "delete_rule",
+                    "label": "撤销跨群共享（恢复默认）" if is_group_to_group else "撤销允许（恢复默认隔离）",
+                }
+            )
             actions.append({"action": "deny", "label": "改为显式拒绝"})
         return WindowAccessVerdict(
             owner_scope=o_scope,
@@ -614,7 +851,15 @@ def evaluate_window_access(
             reason_zh=(
                 "显式允许（但双方默认黑名单已互通，此规则冗余）"
                 if is_redundant
-                else ("显式允许（仅限私聊本人发言且直接相关）" if requires_explicit_allow else "已设置显式「允许」规则")
+                else (
+                    "显式允许（仅限私聊本人发言且直接相关）"
+                    if requires_explicit_allow
+                    else (
+                        "已开启显式跨群共享（可读原群摘要与群友公开记忆）"
+                        if is_group_to_group
+                        else "已设置显式「允许」规则"
+                    )
+                )
             ),
             steps=tuple(steps),
             suggested_actions=tuple(actions),
@@ -648,7 +893,21 @@ def evaluate_window_access(
                 steps=tuple(steps),
                 suggested_actions=({"action": "allow", "label": "显式允许（仅本人相关时生效）"},),
             )
-        p2p_blacklist_note = private_to_private_note if is_private_to_private else ""
+        cond_note = (
+            group_default_note
+            if is_group_to_group
+            else (private_to_private_note if is_private_to_private else "")
+        )
+        detail_zh = (
+            f"未设显式规则；来源方共享模式为「{_mode_zh(owner_share)}」且读取方读取模式为「{_mode_zh(reader_read)}」。"
+            f"{group_default_note}"
+            if is_group_to_group
+            else (
+                f"未设显式规则；来源方共享模式为「{_mode_zh(owner_share)}」且读取方读取模式为「{_mode_zh(reader_read)}」，"
+                "双方均默认开放，因此实际互通。"
+                + (f" {cond_note}" if cond_note else "")
+            )
+        )
         steps.append(
             AccessDecisionStep(
                 layer=4,
@@ -656,12 +915,16 @@ def evaluate_window_access(
                 passed=True,
                 matched=True,
                 code="acl_blacklist_default",
-                detail_zh=(
-                    f"未设显式规则；来源方共享模式为「{_mode_zh(owner_share)}」且读取方读取模式为「{_mode_zh(reader_read)}」，"
-                    "双方均默认开放，因此实际互通。"
-                    + (f" {p2p_blacklist_note}" if p2p_blacklist_note else "")
-                ),
+                detail_zh=detail_zh,
             )
+        )
+        suggested = (
+            (
+                {"action": "allow", "label": "允许跨群共享（含摘要与群友记录）"},
+                {"action": "deny", "label": "设为显式拒绝（阻断此方向）"},
+            )
+            if is_group_to_group
+            else ({"action": "deny", "label": "设为显式拒绝（阻断此方向）"},)
         )
         return WindowAccessVerdict(
             owner_scope=o_scope,
@@ -673,11 +936,15 @@ def evaluate_window_access(
             explicit_effect="",
             explicit_rule_id="",
             redundant_rule=False,
-            conditional_note=p2p_blacklist_note,
+            conditional_note=cond_note,
             reason_code="acl_blacklist_default",
-            reason_zh="群间默认互通（双方均为默认开放/黑名单模式）" if o_scope == "group" and r_scope == "group" else "双方均为默认开放（黑名单）模式",
+            reason_zh=(
+                "群间默认仅随人可见本人公开资料；互通群聊摘要与群友记录需显式开启「允许跨群共享」"
+                if is_group_to_group
+                else "双方均为默认开放（黑名单）模式"
+            ),
             steps=tuple(steps),
-            suggested_actions=({"action": "deny", "label": "设为显式拒绝（阻断此方向）"},),
+            suggested_actions=suggested,
         )
 
     # Otherwise blocked by whitelist mode on at least one side
@@ -880,7 +1147,7 @@ def build_effective_matrix_and_diagnostics(
                     "has_zero_rules": has_zero_rules,
                     "priority": "high" if (has_zero_rules and any_group_has_rules) else "info",
                     "message_zh": (
-                        f"「{gname}」虽未设置显式规则，但因群聊默认黑名单模式，当前正与其余 {len(implicit_peers)} 个群默认互通。"
+                        f"「{gname}」尚未设置显式跨群规则，与其余 {len(implicit_peers)} 个群处于默认策略（仅本人公开资料随人可见；如需共享摘要请显式允许，或隔离此群）。"
                     ),
                 })
         open_group_warnings.sort(key=lambda item: (0 if item["priority"] == "high" else 1, -item["implicit_peer_count"]))

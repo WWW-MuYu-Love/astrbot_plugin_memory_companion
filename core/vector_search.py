@@ -30,14 +30,19 @@ import time
 import weakref
 from typing import Any, Callable, Iterable
 
+from .csls_index import clear_csls_index_cache, ensure_csls_index
+from .entity_vector_pool import clear_entity_vector_pool_cache
+from .evt_probe_pool import clear_evt_probe_pool_cache, ensure_evt_probe_pool
 from .memory_atom import row_value
 from .models import (
     MemoryRecord,
     clean_text,
+    is_matching_embedding_hash,
     is_memory_placeholder,
     memory_embedding_text_hash,
 )
 from .profile_quality import PROFILE_MEMORY_TYPES
+from .scope_envelope import ScopeEnvelope
 
 
 # Retention budget for published snapshots. 64MB used to be hard-coded here,
@@ -83,6 +88,7 @@ _CORPUS_KEEP_METADATA_KEYS: frozenset[str] = frozenset({
     "bot_id",
     "owner_bot_id",
     "participant_user_id",
+    "participant_user_ids",
     "user_id",
     "target_id",
     "group_id",
@@ -107,6 +113,7 @@ _CORPUS_KEEP_METADATA_KEYS: frozenset[str] = frozenset({
     "decay_mode",
     "validity_status",
     "sensitivity",
+    "llm_sensitivity",
     "durability",
     "salience",
     "reinforcement_score",
@@ -152,6 +159,16 @@ _CORPUS_KEEP_METADATA_KEYS: frozenset[str] = frozenset({
 _SHARED_QUERY_VECTOR_CACHE_LOCK = threading.Lock()
 _SHARED_QUERY_VECTOR_CACHE: OrderedDict[tuple[int, str, str, str], tuple[Any, float, tuple[float, ...]]] = OrderedDict()
 _SHARED_QUERY_VECTOR_CACHE_MAX_ENTRIES = 256
+
+# Local L1 LRU/TTL cache for short messages & frequent phrases across ALL
+# embedding tasks (recall queries, indexing short facts, turn probes) to avoid
+# redundant embedding RPC round-trips.
+_SHORT_MSG_EMBED_CACHE_LOCK = threading.Lock()
+_SHORT_MSG_EMBED_CACHE: OrderedDict[tuple[int, str, str, str, str], tuple[Any, float, tuple[float, ...]]] = OrderedDict()
+SHORT_MESSAGE_EMBEDDING_CACHE_MAX_ENTRIES = 1024
+SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS = 256
+SHORT_MESSAGE_EMBEDDING_CACHE_DEFAULT_TTL_SECONDS = 600.0
+_SHORT_MSG_EMBED_STATS = {"hits": 0, "misses": 0, "puts": 0}
 
 
 def _target_corpus_precision(store: Any) -> str:
@@ -280,10 +297,132 @@ def put_shared_query_embedding(
             _SHARED_QUERY_VECTOR_CACHE.popitem(last=False)
 
 
+def _embedding_provider_model_key(provider: Any) -> str:
+    """Extract a stable model identifier string for L1 embedding cache isolation."""
+    cfg = getattr(provider, "provider_config", None)
+    if isinstance(cfg, dict):
+        model = str(cfg.get("model") or "").strip()
+        if model:
+            return model
+    getter = getattr(provider, "get_model", None)
+    if callable(getter):
+        try:
+            model = str(getter() or "").strip()
+            if model:
+                return model
+        except Exception:
+            pass
+    return str(getattr(provider, "model_name", "") or getattr(provider, "model", "") or "").strip()
+
+
+def get_short_message_embedding(
+    provider: Any,
+    provider_id: str,
+    text: str,
+    *,
+    ttl_seconds: float = SHORT_MESSAGE_EMBEDDING_CACHE_DEFAULT_TTL_SECONDS,
+    max_chars: int = SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS,
+) -> list[float]:
+    """Look up a cached normalized embedding for a short message (L1 LRU+TTL)."""
+    norm_text = normalize_query_embedding_text(text)
+    if provider is None or ttl_seconds <= 0 or not norm_text or len(norm_text) > max(1, int(max_chars)):
+        return []
+    model_key = _embedding_provider_model_key(provider)
+    cache_key = (id(provider), type(provider).__qualname__, str(provider_id or ""), model_key, norm_text)
+    now = time.monotonic()
+    with _SHORT_MSG_EMBED_CACHE_LOCK:
+        entry = _SHORT_MSG_EMBED_CACHE.get(cache_key)
+        if entry is None:
+            _SHORT_MSG_EMBED_STATS["misses"] += 1
+            return []
+        provider_ref, stored_at, vector = entry
+        if provider_ref is not None and provider_ref() is not provider:
+            _SHORT_MSG_EMBED_CACHE.pop(cache_key, None)
+            _SHORT_MSG_EMBED_STATS["misses"] += 1
+            return []
+        if now - stored_at > ttl_seconds:
+            _SHORT_MSG_EMBED_CACHE.pop(cache_key, None)
+            _SHORT_MSG_EMBED_STATS["misses"] += 1
+            return []
+        _SHORT_MSG_EMBED_CACHE.move_to_end(cache_key)
+        _SHORT_MSG_EMBED_STATS["hits"] += 1
+        return list(vector)
+
+
+def put_short_message_embedding(
+    provider: Any,
+    provider_id: str,
+    text: str,
+    vector: Iterable[float],
+    *,
+    max_chars: int = SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS,
+) -> None:
+    """Store a normalized short-message embedding in the bounded L1 LRU cache."""
+    norm_text = normalize_query_embedding_text(text)
+    if provider is None or not norm_text or len(norm_text) > max(1, int(max_chars)):
+        return
+    try:
+        provider_ref: Any = weakref.ref(provider)
+    except TypeError:
+        provider_ref = None
+    try:
+        items = iter(vector)
+    except TypeError:
+        return
+    values_list: list[float] = []
+    for v in items:
+        if isinstance(v, bool):
+            return
+        try:
+            fv = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(fv):
+            return
+        values_list.append(fv)
+    if not values_list:
+        return
+    norm = math.hypot(*values_list)
+    if not math.isfinite(norm) or norm <= 0.0:
+        return
+    values = tuple(values_list)
+    model_key = _embedding_provider_model_key(provider)
+    cache_key = (id(provider), type(provider).__qualname__, str(provider_id or ""), model_key, norm_text)
+    now = time.monotonic()
+    with _SHORT_MSG_EMBED_CACHE_LOCK:
+        _SHORT_MSG_EMBED_CACHE[cache_key] = (provider_ref, now, values)
+        _SHORT_MSG_EMBED_CACHE.move_to_end(cache_key)
+        _SHORT_MSG_EMBED_STATS["puts"] += 1
+        while len(_SHORT_MSG_EMBED_CACHE) > SHORT_MESSAGE_EMBEDDING_CACHE_MAX_ENTRIES:
+            _SHORT_MSG_EMBED_CACHE.popitem(last=False)
+
+
+def short_message_embedding_cache_stats() -> dict[str, int]:
+    """Return a snapshot of L1 short-message embedding cache counters."""
+    with _SHORT_MSG_EMBED_CACHE_LOCK:
+        return {
+            "size": len(_SHORT_MSG_EMBED_CACHE),
+            "max_entries": SHORT_MESSAGE_EMBEDDING_CACHE_MAX_ENTRIES,
+            "hits": int(_SHORT_MSG_EMBED_STATS["hits"]),
+            "misses": int(_SHORT_MSG_EMBED_STATS["misses"]),
+            "puts": int(_SHORT_MSG_EMBED_STATS["puts"]),
+        }
+
+
+def clear_short_message_embedding_cache() -> None:
+    """Clear the L1 short-message embedding cache and reset counters."""
+    with _SHORT_MSG_EMBED_CACHE_LOCK:
+        _SHORT_MSG_EMBED_CACHE.clear()
+        _SHORT_MSG_EMBED_STATS["hits"] = 0
+        _SHORT_MSG_EMBED_STATS["misses"] = 0
+        _SHORT_MSG_EMBED_STATS["puts"] = 0
+
+
 def clear_shared_query_embedding_cache() -> None:
-    """Clear the process-wide shared query embedding cache."""
+    """Clear the process-wide shared query and short-message embedding caches."""
     with _SHARED_QUERY_VECTOR_CACHE_LOCK:
         _SHARED_QUERY_VECTOR_CACHE.clear()
+    clear_short_message_embedding_cache()
 
 
 def bounded_cache_bytes(megabytes: Any) -> int:
@@ -642,6 +781,8 @@ class CorpusEntry:
     memory: MemoryRecord
     valid_from_ts: float | None
     valid_to_ts: float | None
+    record_env: ScopeEnvelope | None = None
+    specific_bot_ids: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -704,74 +845,301 @@ def _numpy() -> Any:
         return None
 
 
+def _block_scores_array(block: VectorBlock, query: list[float]) -> Any:
+    """Compute 1D NumPy similarity scores for a block without Python list conversion."""
+    if not block.refs or block.dimension <= 0:
+        return None
+    np = _numpy()
+    if np is None:
+        return None
+    if block.is_view:
+        parent = block.parent_block
+        assert parent is not None
+        parent_mat = parent.matrix
+        indices = block.row_indices
+        count = len(block.refs)
+        parent_rows = int(parent_mat.shape[0])
+        # For dense non-slice views (>=35% of parent block), multiplying the
+        # contiguous parent matrix directly and indexing the tiny 1D result
+        # vector avoids copying O(count * dim) matrix rows on every query while
+        # producing mathematically identical dot products.
+        dense_view = (not isinstance(indices, slice)) and parent_rows > 0 and (count * 100 >= parent_rows * 35)
+        if parent.dtype == "<f8":
+            q64 = np.asarray(query, dtype=np.float64)
+            if dense_view:
+                return (parent_mat @ q64)[indices]
+            if isinstance(indices, slice) or count <= _SCORE_STRIP_ROWS:
+                return parent_mat[indices] @ q64
+            out64 = np.empty(count, dtype=np.float64)
+            for start in range(0, count, _SCORE_STRIP_ROWS):
+                end = min(count, start + _SCORE_STRIP_ROWS)
+                out64[start:end] = parent_mat[indices[start:end]] @ q64
+            return out64
+
+        q32 = np.asarray(query, dtype=np.float32)
+        if isinstance(indices, slice):
+            sub = parent_mat[indices]
+            if sub.dtype == np.float32:
+                return sub @ q32
+            if count <= _SCORE_STRIP_ROWS:
+                return sub.astype(np.float32, copy=False) @ q32
+            out32 = np.empty(count, dtype=np.float32)
+            for start in range(0, count, _SCORE_STRIP_ROWS):
+                end = min(count, start + _SCORE_STRIP_ROWS)
+                out32[start:end] = sub[start:end].astype(np.float32, copy=False) @ q32
+            return out32
+
+        if dense_view and parent_mat.dtype == np.float32:
+            return (parent_mat @ q32)[indices]
+        if count <= _SCORE_STRIP_ROWS:
+            strip = parent_mat[indices]
+            if strip.dtype != np.float32:
+                strip = strip.astype(np.float32, copy=False)
+            return strip @ q32
+        out32 = np.empty(count, dtype=np.float32)
+        for start in range(0, count, _SCORE_STRIP_ROWS):
+            end = min(count, start + _SCORE_STRIP_ROWS)
+            strip = parent_mat[indices[start:end]]
+            if strip.dtype != np.float32:
+                strip = strip.astype(np.float32, copy=False)
+            out32[start:end] = strip @ q32
+        return out32
+
+    mat = block.matrix
+    if mat.dtype == np.float32:
+        q32 = np.asarray(query, dtype=np.float32)
+        return mat @ q32
+    if mat.dtype == np.float16:
+        q32 = np.asarray(query, dtype=np.float32)
+        count = int(mat.shape[0])
+        if count <= _SCORE_STRIP_ROWS:
+            return mat.astype(np.float32, copy=False) @ q32
+        out32 = np.empty(count, dtype=np.float32)
+        for start in range(0, count, _SCORE_STRIP_ROWS):
+            end = min(count, start + _SCORE_STRIP_ROWS)
+            out32[start:end] = mat[start:end].astype(np.float32, copy=False) @ q32
+        return out32
+    q64 = np.asarray(query, dtype=np.float64)
+    return mat @ q64
+
+
 def block_scores(block: VectorBlock, query: list[float]) -> list[float]:
     if not block.refs or block.dimension <= 0:
         return []
-    np = _numpy()
-    if np is not None:
-        if block.is_view:
-            parent = block.parent_block
-            assert parent is not None
-            parent_mat = parent.matrix
-            indices = block.row_indices
-            count = len(block.refs)
-            if parent.dtype == "<f8":
-                q64 = np.asarray(query, dtype=np.float64)
-                if isinstance(indices, slice) or count <= _SCORE_STRIP_ROWS:
-                    return (parent_mat[indices] @ q64).tolist()
-                out64 = np.empty(count, dtype=np.float64)
-                for start in range(0, count, _SCORE_STRIP_ROWS):
-                    end = min(count, start + _SCORE_STRIP_ROWS)
-                    out64[start:end] = parent_mat[indices[start:end]] @ q64
-                return out64.tolist()
-
-            q32 = np.asarray(query, dtype=np.float32)
-            if isinstance(indices, slice):
-                sub = parent_mat[indices]
-                if sub.dtype == np.float32:
-                    return (sub @ q32).tolist()
-                if count <= _SCORE_STRIP_ROWS:
-                    return (sub.astype(np.float32, copy=False) @ q32).tolist()
-                out32 = np.empty(count, dtype=np.float32)
-                for start in range(0, count, _SCORE_STRIP_ROWS):
-                    end = min(count, start + _SCORE_STRIP_ROWS)
-                    out32[start:end] = sub[start:end].astype(np.float32, copy=False) @ q32
-                return out32.tolist()
-
-            if count <= _SCORE_STRIP_ROWS:
-                strip = parent_mat[indices]
-                if strip.dtype != np.float32:
-                    strip = strip.astype(np.float32, copy=False)
-                return (strip @ q32).tolist()
-            out32 = np.empty(count, dtype=np.float32)
-            for start in range(0, count, _SCORE_STRIP_ROWS):
-                end = min(count, start + _SCORE_STRIP_ROWS)
-                strip = parent_mat[indices[start:end]]
-                if strip.dtype != np.float32:
-                    strip = strip.astype(np.float32, copy=False)
-                out32[start:end] = strip @ q32
-            return out32.tolist()
-
-        mat = block.matrix
-        if mat.dtype == np.float32:
-            q32 = np.asarray(query, dtype=np.float32)
-            return (mat @ q32).tolist()
-        if mat.dtype == np.float16:
-            q32 = np.asarray(query, dtype=np.float32)
-            count = int(mat.shape[0])
-            if count <= _SCORE_STRIP_ROWS:
-                return (mat.astype(np.float32, copy=False) @ q32).tolist()
-            out32 = np.empty(count, dtype=np.float32)
-            for start in range(0, count, _SCORE_STRIP_ROWS):
-                end = min(count, start + _SCORE_STRIP_ROWS)
-                out32[start:end] = mat[start:end].astype(np.float32, copy=False) @ q32
-            return out32.tolist()
-        q64 = np.asarray(query, dtype=np.float64)
-        return (mat @ q64).tolist()
+    arr = _block_scores_array(block, query)
+    if arr is not None:
+        return arr.tolist()
 
     code = _DTYPE_STRUCT_CODE.get(block.dtype, "f")
     rows = struct.iter_unpack(f"<{block.dimension}{code}", block.values)
     return [math.fsum(a * b for a, b in zip(row, query)) for row in rows]
+
+
+_DEFAULT_BLOCK_SCORES = block_scores
+
+
+def _threshold_for_dtype(np: Any, dtype: Any, threshold: float) -> tuple[bool, Any]:
+    """Return ``(possible, typed_threshold)`` matching ``float(x) >= threshold`` exactly."""
+    try:
+        thresh = float(threshold)
+    except (TypeError, ValueError):
+        return False, None
+    if math.isnan(thresh):
+        return False, None
+    if dtype == np.float32:
+        finfo = np.finfo(np.float32)
+        if thresh > float(finfo.max):
+            return False, None
+        if thresh <= float(finfo.min):
+            return True, None
+        t32 = np.float32(thresh)
+        if float(t32) < thresh:
+            t32 = np.nextafter(t32, np.float32(np.inf))
+        return True, t32
+    if math.isinf(thresh):
+        if thresh > 0.0:
+            return False, None
+        return True, None
+    return True, np.float64(thresh)
+
+
+def _select_top_k_from_scores(
+    scores: Any,
+    refs: tuple[VectorRef, ...],
+    *,
+    top_k: int,
+    threshold: float = -1.0,
+    excluded_types: frozenset[str] = frozenset(),
+    ref_filter: Callable[[VectorRef], bool] | None = None,
+) -> list[tuple[float, VectorRef]]:
+    if top_k <= 0 or not refs:
+        return []
+    return heapq.nsmallest(
+        top_k,
+        (
+            (max(-1.0, min(1.0, float(score))), ref)
+            for score, ref in zip(scores, refs)
+            if math.isfinite(score)
+            and score >= threshold
+            and not (excluded_types and ref.memory_type in excluded_types)
+            and (ref_filter is None or ref_filter(ref))
+        ),
+        key=lambda item: (-item[0], item[1].memory_id),
+    )
+
+
+def _select_top_k_numpy(
+    raw_scores: Any,
+    refs: tuple[VectorRef, ...],
+    *,
+    top_k: int,
+    threshold: float = -1.0,
+    excluded_types: frozenset[str] = frozenset(),
+    ref_filter: Callable[[VectorRef], bool] | None = None,
+) -> list[tuple[float, VectorRef]]:
+    np = _numpy()
+    if np is None:
+        return _select_top_k_from_scores(
+            raw_scores,
+            refs,
+            top_k=top_k,
+            threshold=threshold,
+            excluded_types=excluded_types,
+            ref_filter=ref_filter,
+        )
+    if top_k <= 0 or not refs:
+        return []
+    count = min(len(refs), int(raw_scores.shape[0]))
+    if count <= 0:
+        return []
+    scores_view = raw_scores[:count]
+    possible, typed_threshold = _threshold_for_dtype(np, scores_view.dtype, threshold)
+    if not possible:
+        return []
+
+    mask = np.isfinite(scores_view)
+    if typed_threshold is not None:
+        mask &= scores_view >= typed_threshold
+    valid_indices = np.flatnonzero(mask)
+    valid_count = int(valid_indices.size)
+    if valid_count <= 0:
+        return []
+
+    lo = scores_view.dtype.type(-1.0)
+    hi = scores_view.dtype.type(1.0)
+    valid_scores = np.clip(scores_view[valid_indices], lo, hi)
+    has_filter = bool(excluded_types) or ref_filter is not None
+
+    if valid_count <= top_k:
+        raw_vals = valid_scores.tolist()
+        raw_idxs = valid_indices.tolist()
+        out: list[tuple[float, VectorRef]] = []
+        for score_val, idx in zip(raw_vals, raw_idxs):
+            ref = refs[idx]
+            if excluded_types and ref.memory_type in excluded_types:
+                continue
+            if ref_filter is not None and not ref_filter(ref):
+                continue
+            out.append((score_val, ref))
+        out.sort(key=lambda item: (-item[0], item[1].memory_id))
+        return out
+
+    collected: list[tuple[float, VectorRef]] = []
+    rem_scores = valid_scores
+    rem_orig_idx = valid_indices
+    window = min(valid_count, max(top_k * 4, 64)) if has_filter else top_k
+
+    while len(collected) < top_k and rem_scores.size > 0:
+        rem_n = int(rem_scores.size)
+        if rem_n <= window:
+            batch_vals = rem_scores.tolist()
+            batch_idxs = rem_orig_idx.tolist()
+            for score_val, idx in zip(batch_vals, batch_idxs):
+                ref = refs[idx]
+                if excluded_types and ref.memory_type in excluded_types:
+                    continue
+                if ref_filter is not None and not ref_filter(ref):
+                    continue
+                collected.append((score_val, ref))
+            break
+
+        kth = rem_n - window
+        part = np.argpartition(rem_scores, kth)
+        cutoff = rem_scores[part[kth]]
+        right = part[kth:]
+        left = part[:kth]
+        left_scores = rem_scores[left]
+        tied_mask = left_scores == cutoff
+        if bool(np.any(tied_mask)):
+            batch_pos = np.concatenate((right, left[tied_mask]))
+            next_pos = left[~tied_mask]
+        else:
+            batch_pos = right
+            next_pos = left
+
+        batch_vals = rem_scores[batch_pos].tolist()
+        batch_idxs = rem_orig_idx[batch_pos].tolist()
+        for score_val, idx in zip(batch_vals, batch_idxs):
+            ref = refs[idx]
+            if excluded_types and ref.memory_type in excluded_types:
+                continue
+            if ref_filter is not None and not ref_filter(ref):
+                continue
+            collected.append((score_val, ref))
+
+        if len(collected) >= top_k:
+            break
+        rem_scores = rem_scores[next_pos]
+        rem_orig_idx = rem_orig_idx[next_pos]
+        window = min(int(rem_scores.size), max(window * 4, top_k * 4))
+
+    if len(collected) > top_k:
+        return heapq.nsmallest(
+            top_k,
+            collected,
+            key=lambda item: (-item[0], item[1].memory_id),
+        )
+    collected.sort(key=lambda item: (-item[0], item[1].memory_id))
+    return collected
+
+
+def block_top_k(
+    block: VectorBlock,
+    query: list[float],
+    *,
+    top_k: int,
+    threshold: float = -1.0,
+    excluded_types: frozenset[str] = frozenset(),
+    ref_filter: Callable[[VectorRef], bool] | None = None,
+) -> list[tuple[float, VectorRef]]:
+    """Return exact top-k ``(clamped_score, VectorRef)`` pairs for a block.
+
+    Selects top-k indices inside NumPy via ``np.argpartition`` before
+    materializing Python objects, cutting GIL hold time and list churn while
+    preserving exact tie-breaking on ``(-score, memory_id)``.
+    """
+    if top_k <= 0 or not block.refs or block.dimension <= 0:
+        return []
+    if _numpy() is not None:
+        raw_scores = _block_scores_array(block, query)
+        if raw_scores is None:
+            return []
+        return _select_top_k_numpy(
+            raw_scores,
+            block.refs,
+            top_k=top_k,
+            threshold=threshold,
+            excluded_types=excluded_types,
+            ref_filter=ref_filter,
+        )
+    return _select_top_k_from_scores(
+        block_scores(block, query),
+        block.refs,
+        top_k=top_k,
+        threshold=threshold,
+        excluded_types=excluded_types,
+        ref_filter=ref_filter,
+    )
 
 
 def _normalized_bytes(
@@ -1315,7 +1683,13 @@ def _build_blocks(
                 continue
             counts["embedding_candidates"] += 1
             text_hash = hash_memory(memory, max_text_chars, expected_revision)
-            if not row["embedding_text_hash"] or row["embedding_text_hash"] != text_hash:
+            stored_hash = clean_text(row["embedding_text_hash"], 80)
+            if not stored_hash or not is_matching_embedding_hash(
+                memory,
+                stored_hash,
+                max_chars=max_text_chars,
+                v2_hash=text_hash,
+            ):
                 counts["embedding_stale"] += 1
                 continue
             if row["embedding_dimension"] != dimension:
@@ -1324,7 +1698,7 @@ def _build_blocks(
             allowed.append(
                 VectorRef(
                     memory.id,
-                    text_hash,
+                    stored_hash,
                     memory.updated_at,
                     memory.memory_type,
                     memory_time_ranges(memory),
@@ -1383,12 +1757,16 @@ def _ensure_store_vector_caches(store: Any) -> tuple[dict[tuple, VectorSnapshot]
     prev_sig = getattr(store, "_vector_cache_sync_sig", None)
     if prev_sig is not None and sig != prev_sig:
         # Detect external .clear(), dict replacement, snapshot mutation, or parser override.
-        if sig[0] != prev_sig[0] or sig[2] != prev_sig[2]:
+        if (
+            sig[0] != prev_sig[0]
+            or sig[2] != prev_sig[2]
+            or (not search_cache and prev_sig[1])
+            or any(prev_sig[1].get(k) != v for k, v in sig[1].items() if k in prev_sig[1])
+        ):
             corpus_cache.clear()
-        elif not search_cache and prev_sig[1]:
-            corpus_cache.clear()
-        elif any(prev_sig[1].get(k) != v for k, v in sig[1].items() if k in prev_sig[1]):
-            corpus_cache.clear()
+            clear_evt_probe_pool_cache(store)
+            clear_csls_index_cache(store)
+            clear_entity_vector_pool_cache(store)
     return search_cache, corpus_cache
 
 
@@ -1593,6 +1971,7 @@ def _populate_corpus_from_rows(
         "embedding_reused_rows": 0,
     }
     fetch_inline_vectors = not reusable_rows
+    accepts_envelope = bool(eligible is not None and getattr(eligible, "_accepts_precomputed_envelope", False))
     for rows in _row_batches(
         conn,
         provider_id,
@@ -1611,7 +1990,13 @@ def _populate_corpus_from_rows(
             vf_ts, vt_ts = _entry_timestamps(memory)
             valid_until = min(valid_until, _boundary_from_timestamps(vf_ts, vt_ts, selection_time))
             text_hash = hash_memory(memory, max_text_chars, expected_revision)
-            if not row["embedding_text_hash"] or row["embedding_text_hash"] != text_hash:
+            stored_hash = clean_text(row["embedding_text_hash"], 80)
+            if not stored_hash or not is_matching_embedding_hash(
+                memory,
+                stored_hash,
+                max_chars=max_text_chars,
+                v2_hash=text_hash,
+            ):
                 corpus.bad_status[mid] = "stale"
                 if eligible is None or eligible(memory):
                     counts["embedding_candidates"] += 1
@@ -1629,15 +2014,27 @@ def _populate_corpus_from_rows(
                 continue
             ref = VectorRef(
                 mid,
-                text_hash,
+                stored_hash,
                 memory.updated_at,
                 memory.memory_type,
                 memory_time_ranges(memory),
                 str(row_value(row, "embedding_updated_at", "") or ""),
             )
             slim_memory = _slim_corpus_memory(memory)
-            corpus.entries[mid] = CorpusEntry(ref=ref, memory=slim_memory, valid_from_ts=vf_ts, valid_to_ts=vt_ts)
-            if materialize_all or (eligible is not None and eligible(slim_memory)):
+            entry = CorpusEntry(ref=ref, memory=slim_memory, valid_from_ts=vf_ts, valid_to_ts=vt_ts)
+            corpus.entries[mid] = entry
+            if materialize_all:
+                is_eligible = True
+            elif eligible is None:
+                is_eligible = False
+            elif accepts_envelope:
+                rec_env, bot_ids = ScopeEnvelope.from_record_with_bot_ids(slim_memory)
+                entry.record_env = rec_env
+                entry.specific_bot_ids = bot_ids
+                is_eligible = bool(eligible(slim_memory, record_env=rec_env, specific_bot_ids=bot_ids))
+            else:
+                is_eligible = bool(eligible(slim_memory))
+            if is_eligible:
                 counts["embedding_candidates"] += 1
                 to_normalize.append(ref)
                 if batch_inline_payloads is not None:
@@ -1693,6 +2090,52 @@ def _corpus_base_counts(corpus: VectorCorpus) -> dict[str, int]:
     }
 
 
+_MAX_INCREMENTAL_SELECTION_PATCH_ROWS = 256
+
+
+def _patch_selection_cache_entry(
+    corpus: VectorCorpus,
+    prev_entry: SelectionCacheEntry,
+    changed_ids: Sequence[str],
+    eligible: Callable[[MemoryRecord], bool],
+    selection_time: float,
+) -> SelectionCacheEntry:
+    """Incrementally update a cached scope selection for a small corpus delta.
+
+    Soundness contract: caller MUST verify ``acl_rev`` is unchanged and
+    ``prev_entry.built_at <= selection_time < prev_entry.valid_until`` so every
+    unchanged entry's eligibility and bitemporal validity remain mathematically
+    invariant.
+    """
+    changed_set = set(changed_ids)
+    kept: list[str] = [
+        mid
+        for mid in prev_entry.selected_ids
+        if mid not in changed_set and mid in corpus.entries
+    ]
+    valid_until = prev_entry.valid_until
+    seen_changed: set[str] = set()
+    for mid in changed_ids:
+        if not mid or mid in seen_changed:
+            continue
+        seen_changed.add(mid)
+        entry = corpus.entries.get(mid)
+        if entry is None:
+            continue
+        valid_until = min(valid_until, _entry_next_boundary(entry, selection_time))
+        if eligible(entry.memory):
+            kept.append(mid)
+    total_entries = len(corpus.entries)
+    unauthorized = max(0, total_entries - len(kept))
+    return SelectionCacheEntry(
+        built_at=selection_time,
+        valid_until=valid_until,
+        selected_ids=tuple(kept),
+        candidates_count=len(kept),
+        unauthorized_count=unauthorized,
+    )
+
+
 def _select_corpus_entries(
     corpus: VectorCorpus,
     authorization_key: tuple,
@@ -1716,12 +2159,27 @@ def _select_corpus_entries(
     selected: list[str] = []
     valid_until = math.inf
     unauthorized = 0
-    for mid, entry in corpus.entries.items():
-        valid_until = min(valid_until, _entry_next_boundary(entry, selection_time))
-        if eligible(entry.memory):
-            selected.append(mid)
-        else:
-            unauthorized += 1
+    accepts_envelope = bool(getattr(eligible, "_accepts_precomputed_envelope", False))
+    if accepts_envelope:
+        for mid, entry in corpus.entries.items():
+            valid_until = min(valid_until, _entry_next_boundary(entry, selection_time))
+            rec_env = entry.record_env
+            bot_ids = entry.specific_bot_ids
+            if rec_env is None or bot_ids is None:
+                rec_env, bot_ids = ScopeEnvelope.from_record_with_bot_ids(entry.memory)
+                entry.record_env = rec_env
+                entry.specific_bot_ids = bot_ids
+            if eligible(entry.memory, record_env=rec_env, specific_bot_ids=bot_ids):
+                selected.append(mid)
+            else:
+                unauthorized += 1
+    else:
+        for mid, entry in corpus.entries.items():
+            valid_until = min(valid_until, _entry_next_boundary(entry, selection_time))
+            if eligible(entry.memory):
+                selected.append(mid)
+            else:
+                unauthorized += 1
 
     entry_obj = SelectionCacheEntry(
         built_at=selection_time,
@@ -2039,6 +2497,12 @@ def _search_via_warm_corpus(
     if delta is None:
         return None
     changed_ids, new_last_seq = delta
+    prev_corpus_rev = corpus.corpus_revision
+    prev_sel = (
+        corpus.selection_cache.get((authorization_key, prev_corpus_rev, acl_rev))
+        if (prev_corpus_rev is not None and acl_rev is not None)
+        else None
+    )
     working = corpus.clone_for_update()
     target_dtype = _precision_to_dtype(working.precision)
     where = _candidate_where(store, include_pending)
@@ -2064,6 +2528,21 @@ def _search_via_warm_corpus(
             selection_time=selection_time,
         )
         working.selection_cache.clear()
+        if (
+            prev_sel is not None
+            and corpus_rev is not None
+            and acl_rev is not None
+            and len(changed_ids) <= _MAX_INCREMENTAL_SELECTION_PATCH_ROWS
+            and prev_sel.built_at <= selection_time < prev_sel.valid_until
+        ):
+            patched_sel = _patch_selection_cache_entry(
+                working,
+                prev_sel,
+                changed_ids,
+                eligible,
+                selection_time,
+            )
+            working.selection_cache[(authorization_key, corpus_rev, acl_rev)] = patched_sel
     working.corpus_revision = corpus_rev
     working.last_change_seq = new_last_seq
     working.retrieval_revision = revision
@@ -2304,6 +2783,7 @@ def search_embeddings_sync(
     excluded_memory_types: frozenset[str] = frozenset(),
     ref_filter: Callable[[VectorRef], bool] | None = None,
     post_filter: Callable[[MemoryRecord], bool] | None = None,
+    csls_hubness_enabled: bool = False,
 ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
     started = time.perf_counter()
     counts = {
@@ -2347,6 +2827,7 @@ def search_embeddings_sync(
     corpus_key = (provider_id, dimension, bool(include_pending), max_text_chars, target_precision)
     budget = cache_budget_bytes(store)
     excluded_types = frozenset(excluded_memory_types) if excluded_memory_types else frozenset()
+    csls_enabled = bool(csls_hubness_enabled)
     selected: list[tuple[float, VectorRef]] = []
 
     def check_cancelled() -> None:
@@ -2355,17 +2836,31 @@ def search_embeddings_sync(
 
     def accept(block: VectorBlock) -> None:
         check_cancelled()
-        scores = block_scores(block, query)
-        best = heapq.nsmallest(
-            top_k,
-            ((max(-1.0, min(1.0, score)), ref) for score, ref in zip(scores, block.refs)
-             if math.isfinite(score) and score >= threshold
-             and not (excluded_types and ref.memory_type in excluded_types)
-             and (ref_filter is None or ref_filter(ref))),
-            key=lambda item: (-item[0], item[1].memory_id),
-        )
-        selected[:] = heapq.nsmallest(top_k, selected + best,
-                                     key=lambda item: (-item[0], item[1].memory_id))
+        if block_scores is _DEFAULT_BLOCK_SCORES:
+            best = block_top_k(
+                block,
+                query,
+                top_k=top_k,
+                threshold=threshold,
+                excluded_types=excluded_types,
+                ref_filter=ref_filter,
+            )
+        else:
+            scores = block_scores(block, query)
+            best = _select_top_k_from_scores(
+                scores,
+                block.refs,
+                top_k=top_k,
+                threshold=threshold,
+                excluded_types=excluded_types,
+                ref_filter=ref_filter,
+            )
+        if best:
+            selected[:] = heapq.nsmallest(
+                top_k,
+                selected + best,
+                key=lambda item: (-item[0], item[1].memory_id),
+            )
 
     def _materialize_selected_rows(conn: Any) -> tuple[list[MemoryRecord], dict[str, float], int]:
         ids = [ref.memory_id for _, ref in selected]
@@ -2382,7 +2877,7 @@ def search_embeddings_sync(
             if (
                 memory is None
                 or memory.updated_at != ref.updated_at
-                or memory_embedding_text_hash(memory, max_chars=max_text_chars) != ref.text_hash
+                or not is_matching_embedding_hash(memory, ref.text_hash, max_chars=max_text_chars)
                 or not eligible(memory)
                 or (excluded_types and memory.memory_type in excluded_types)
                 or (post_filter is not None and not post_filter(memory))
@@ -2396,8 +2891,33 @@ def search_embeddings_sync(
         selected.clear()
         hot_counts = dict(counts)
         hot_counts.update(dict(hot_snapshot.counts))
-        for block in hot_snapshot.blocks:
-            accept(block)
+        hot_csls_applied = False
+        hot_csls_corpus_size = 0
+        hot_csls_median = 0.0
+        hot_csls_raw_cos: dict[str, float] = {}
+        if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES:
+            hot_csls_index = ensure_csls_index(
+                store,
+                scope_key=key,
+                vector_revision=str(expected_revision),
+                cache_epoch=hot_epoch,
+                blocks=hot_snapshot.blocks,
+            )
+            if hot_csls_index is not None and hot_csls_index.ready:
+                selected[:], hot_csls_raw_cos, _ = hot_csls_index.select_top_k_across_blocks(
+                    hot_snapshot.blocks,
+                    query,
+                    top_k=top_k,
+                    threshold=threshold,
+                    excluded_types=excluded_types,
+                    ref_filter=ref_filter,
+                )
+                hot_csls_applied = True
+                hot_csls_corpus_size = hot_csls_index.corpus_size
+                hot_csls_median = hot_csls_index.median_density
+        if not hot_csls_applied:
+            for block in hot_snapshot.blocks:
+                accept(block)
         # Materialize the tiny top_k result set without blocking on slow cold builds or prewarm.
         vconn, vlock = store._vector_read_connection()
         acquired_vlock = vlock.acquire(blocking=False)
@@ -2434,6 +2954,19 @@ def search_embeddings_sync(
                     sc.pop(key, None)
                     sc[key] = hot_snapshot
                     _record_cache_sync_signature(store)
+        hot_authorized_rows = (
+            len(hot_snapshot.candidate_ids)
+            if hot_snapshot.candidate_ids is not None
+            else sum(len(b.refs) for b in hot_snapshot.blocks)
+        )
+        evt_pool = ensure_evt_probe_pool(
+            store,
+            scope_key=key,
+            vector_revision=str(expected_revision),
+            cache_epoch=hot_epoch,
+            blocks=hot_snapshot.blocks,
+            total_rows=hot_authorized_rows,
+        )
         hot_counts.update({
             "embedding_reason": "applied",
             "embedding_hits": len(results_out),
@@ -2457,6 +2990,13 @@ def search_embeddings_sync(
             "embedding_search_ms": round((time.perf_counter() - started) * 1000, 3),
             "embedding_revision": expected_revision,
             "embedding_threshold": threshold,
+            "evt_probe_corpus_size": hot_authorized_rows,
+            "evt_probe_count": len(evt_pool.memory_ids) if evt_pool is not None else 0,
+            "evt_probe_bytes": evt_pool.byte_size if evt_pool is not None else 0,
+            "csls_applied": hot_csls_applied,
+            "csls_corpus_size": hot_csls_corpus_size,
+            "csls_median_density": hot_csls_median,
+            **({"csls_raw_vector_scores": hot_csls_raw_cos} if hot_csls_applied else {}),
         })
         return results_out, scores_out, hot_counts
 
@@ -2677,6 +3217,33 @@ def search_embeddings_sync(
                             counts=counts,
                         )
 
+                csls_applied = False
+                csls_corpus_size = 0
+                csls_median = 0.0
+                csls_raw_cos: dict[str, float] = {}
+                if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES:
+                    csls_target = publish if publish is not None else (snapshot if cache_hit else None)
+                    csls_blocks = csls_target.blocks if (csls_target is not None and getattr(csls_target, "complete", False)) else ()
+                    csls_index = ensure_csls_index(
+                        store,
+                        scope_key=key,
+                        vector_revision=str(revision),
+                        cache_epoch=cache_epoch,
+                        blocks=csls_blocks,
+                    ) if csls_blocks else None
+                    if csls_index is not None and csls_index.ready and csls_blocks:
+                        selected[:], csls_raw_cos, _ = csls_index.select_top_k_across_blocks(
+                            csls_blocks,
+                            query,
+                            top_k=top_k,
+                            threshold=threshold,
+                            excluded_types=excluded_types,
+                            ref_filter=ref_filter,
+                        )
+                        csls_applied = True
+                        csls_corpus_size = csls_index.corpus_size
+                        csls_median = csls_index.median_density
+
                 results, scores, materialized_count = _materialize_selected_rows(conn)
             finally:
                 if reusable is not None:
@@ -2717,6 +3284,21 @@ def search_embeddings_sync(
         snapshot_rows_out = len(corpus_to_publish.entries) if corpus_to_publish is not None and corpus_hit else counts["embedding_scanned_rows"]
         if corpus_hit and corpus_delta_rows > 0:
             scanned_out = corpus_delta_rows
+        probe_blocks = target.blocks if target is not None else ()
+        if target is not None and target.candidate_ids is not None:
+            authorized_vector_rows = len(target.candidate_ids)
+        elif probe_blocks:
+            authorized_vector_rows = sum(len(b.refs) for b in probe_blocks)
+        else:
+            authorized_vector_rows = int(counts.get("embedding_candidates") or 0)
+        evt_pool = ensure_evt_probe_pool(
+            store,
+            scope_key=key,
+            vector_revision=str(revision),
+            cache_epoch=cache_epoch,
+            blocks=probe_blocks,
+            total_rows=authorized_vector_rows,
+        )
         counts.update({
             "embedding_reason": "applied",
             "embedding_hits": len(results),
@@ -2740,5 +3322,12 @@ def search_embeddings_sync(
             "embedding_search_ms": round((time.perf_counter() - started) * 1000, 3),
             "embedding_revision": expected_revision,
             "embedding_threshold": threshold,
+            "evt_probe_corpus_size": authorized_vector_rows,
+            "evt_probe_count": len(evt_pool.memory_ids) if evt_pool is not None else 0,
+            "evt_probe_bytes": evt_pool.byte_size if evt_pool is not None else 0,
+            "csls_applied": csls_applied,
+            "csls_corpus_size": csls_corpus_size,
+            "csls_median_density": csls_median,
+            **({"csls_raw_vector_scores": csls_raw_cos} if csls_applied else {}),
         })
         return results, scores, counts

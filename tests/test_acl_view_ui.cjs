@@ -224,7 +224,8 @@ test("window mode (default) surfaces 5 real chats, folds 14 system windows, show
   assert.ok(html.includes("项目协作群"));
   assert.ok(html.includes("在这里聊天时，她能想起哪些地方的事？"));
   assert.ok(html.includes("在别的地方聊天时，哪些窗口能想起这里的事？"));
-  assert.ok(html.includes("实际可读 · 群间默认互通"));
+  assert.ok(html.includes("仅随人可读 · 完整共享需允许"));
+  assert.ok(html.includes("允许跨群共享"));
   assert.ok(html.includes("实际可读 · 显式允许（冗余）"));
   assert.ok(html.includes("实际不可读 · 默认隔离"));
   assert.ok(html.includes("沿用全局（开）"));
@@ -416,14 +417,19 @@ test("global quick-strategy plans and bulk window actions produce accurate dry-r
     { id: "r-allow-p-g2", owner_scope: "private", owner_id: "100001", reader_scope: "group", reader_id: "200002", effect: "allow", enabled: true }
   );
 
-  // 1. global_groups_all_open (keepIsolated=true preserves 200003 policy)
+  // 1. global_groups_all_open (keepIsolated=true preserves 200003 policy and keeps/upserts explicit g2g allow rules)
   const keepPlan = aclView.buildPresetPlan("global_groups_all_open", { data, keepIsolated: true });
   assert.equal(keepPlan.delete_policies.length, 0);
-  assert.ok(keepPlan.delete_rule_ids.includes("r1") && keepPlan.delete_rule_ids.includes("r2"));
+  assert.equal(keepPlan.delete_rule_ids.includes("r1"), false);
+  assert.equal(keepPlan.delete_rule_ids.includes("r2"), false);
+  assert.ok(keepPlan.upsert_rules.length >= 4);
+  assert.ok(keepPlan.upsert_rules.every((r) => r.owner_scope === "group" && r.reader_scope === "group" && r.effect === "allow"));
+  assert.equal(keepPlan.upsert_rules.some((r) => r.owner_id === "200003" || r.reader_id === "200003"), false);
 
   // 2. global_groups_all_open (keepIsolated=false deletes 200003 whitelist policy cleanly because tri-states are null)
   const openAllPlan = aclView.buildPresetPlan("global_groups_all_open", { data, keepIsolated: false });
   assert.deepEqual(openAllPlan.delete_policies, [{ window_scope: "group", window_id: "200003" }]);
+  assert.ok(openAllPlan.upsert_rules.some((r) => r.owner_id === "200003" && r.effect === "allow"));
 
   // 3. global_groups_all_isolated sets remaining 3 open groups to whitelist/whitelist while keeping null tri-state
   const isoAllPlan = aclView.buildPresetPlan("global_groups_all_isolated", { data });
@@ -474,4 +480,89 @@ test("global quick-strategy plans and bulk window actions produce accurate dry-r
     peers: [data.windows[1], data.windows[2]],
   });
   assert.deepEqual(bulkReset.delete_rule_ids.sort(), ["r1", "r3"]);
+});
+
+test("acl-view.js UMD passes root into factory so mount() uses window.MemorySearchEngine IME guards with zero ReferenceError in strict mode", () => {
+  const vm = require("node:vm");
+  const searchEngine = require(path.join(PANEL_DIR, "search-engine.js"));
+  const aclSrc = fs.readFileSync(ACL_VIEW_PATH, "utf8");
+
+  const imeCalls = { create: 0, start: 0, end: 0, check: 0 };
+  const spyEngine = Object.assign({}, searchEngine, {
+    createImeState() {
+      imeCalls.create += 1;
+      return searchEngine.createImeState();
+    },
+    markImeCompositionStart(st) {
+      imeCalls.start += 1;
+      return searchEngine.markImeCompositionStart(st);
+    },
+    markImeCompositionEnd(st) {
+      imeCalls.end += 1;
+      return searchEngine.markImeCompositionEnd(st);
+    },
+    isImeComposing(ev, st) {
+      imeCalls.check += 1;
+      return searchEngine.isImeComposing(ev, st);
+    },
+  });
+
+  const makeMockInput = (id) => {
+    const listeners = new Map();
+    return {
+      id,
+      value: "",
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, ev) {
+        for (const fn of listeners.get(type) || []) fn(ev || {});
+      },
+    };
+  };
+
+  const sandbox = {
+    window: { MemorySearchEngine: spyEngine, setTimeout, clearTimeout },
+    document: { addEventListener() {}, removeEventListener() {} },
+    console,
+    performance,
+    Date,
+    Map,
+    WeakMap,
+    Set,
+    Array,
+    Object,
+  };
+  vm.runInNewContext('"use strict";\n' + aclSrc, sandbox);
+  const mod = sandbox.window.MemoryAclView;
+  assert.ok(mod && typeof mod.mount === "function", "MemoryAclView must attach onto root/window");
+
+  const data = makeSyntheticFixture();
+  for (const mode of ["window", "matrix"]) {
+    mod.setMode(mode);
+    const pickerInput = mode === "window" ? makeMockInput("aclPickerSearch") : null;
+    const mxInput = mode === "matrix" ? makeMockInput("aclMxSearch") : null;
+    const host = Object.assign(makeHost(), {
+      $: (sel) => {
+        if (sel === "#aclPickerSearch") return pickerInput;
+        if (sel === "#aclMxSearch") return mxInput;
+        return null;
+      },
+      $$: () => [],
+    });
+    const fakeNode = { addEventListener() {}, removeEventListener() {}, querySelector: () => null, querySelectorAll: () => [] };
+    assert.doesNotThrow(() => mod.mount(fakeNode, data, host), `${mode} mode mount() must not throw ReferenceError: root is not defined`);
+    const activeInput = mode === "window" ? pickerInput : mxInput;
+    assert.ok(activeInput, `${mode} mode must have search input`);
+    activeInput.dispatch("compositionstart", {});
+    activeInput.dispatch("input", { target: activeInput });
+    activeInput.dispatch("compositionend", { target: activeInput });
+    activeInput.dispatch("keydown", { key: "Enter" });
+  }
+
+  assert.ok(imeCalls.create >= 2, `createImeState must run for both window and matrix search inputs, got ${imeCalls.create}`);
+  assert.ok(imeCalls.start >= 2, `markImeCompositionStart must run via root.MemorySearchEngine, got ${imeCalls.start}`);
+  assert.ok(imeCalls.end >= 2, `markImeCompositionEnd must run via root.MemorySearchEngine, got ${imeCalls.end}`);
+  assert.ok(imeCalls.check >= 2, `isImeComposing must run via root.MemorySearchEngine, got ${imeCalls.check}`);
 });

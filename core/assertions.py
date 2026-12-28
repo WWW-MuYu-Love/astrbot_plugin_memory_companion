@@ -22,6 +22,19 @@ from typing import Any
 
 from .models import clean_text
 from .profile_quality import normalize_profile_value
+from .temporal_freshness import (
+    EPHEMERAL_PROGRESS_TTL_HOURS,
+    MULTI_DAY_SITUATIONAL_TTL_HOURS,
+    SAME_DAY_ERRAND_TTL_HOURS,
+    SITUATIONAL_TIERS,
+    SITUATIONAL_TIER_EPHEMERAL_PROGRESS,
+    SITUATIONAL_TIER_MULTI_DAY,
+    SITUATIONAL_TIER_SAME_DAY_ERRAND,
+    SITUATIONAL_TIER_TTL_HOURS,
+    classify_situational_tier,
+    normalize_situational_tier,
+    situational_ttl_hours_for_tier,
+)
 
 
 #: Bare third-person pronoun subjects that contradict a self-attributed claim.
@@ -56,9 +69,32 @@ _HARD_ROLE_PLAY_PREFIX_RE = re.compile(
 _HARD_REPORTED_PREFIX_RE = re.compile(r"^(?:他说|她说|他们说|别人说)")
 
 
+NON_FACT_EPISTEMIC_STANCES: frozenset[str] = frozenset({
+    "joke_or_sarcasm",
+    "roleplay",
+    "hypothetical",
+    "third_party_report",
+    "fleeting_mood",
+})
+
+SPECULATIVE_EPISTEMIC_STANCES: frozenset[str] = frozenset({"hypothetical"})
+
+_EPISTEMIC_STANCE_ALIASES: dict[str, str] = {
+    "speculative": "hypothetical",
+    "speculation": "hypothetical",
+    "uncertain": "hypothetical",
+    "unverified": "hypothetical",
+    "guess": "hypothetical",
+    "conjecture": "hypothetical",
+    "suspicion": "hypothetical",
+}
+
+
 def normalize_epistemic_stance(raw: Any) -> str:
     text = clean_text(raw, 40).lower().replace("-", "_").replace(" ", "_")
-    return text if text in EPISTEMIC_STANCES else ""
+    if text in EPISTEMIC_STANCES:
+        return text
+    return _EPISTEMIC_STANCE_ALIASES.get(text, "")
 
 
 def normalize_about_who(raw: Any) -> str:
@@ -200,6 +236,9 @@ MULTI_VALUE_DIMENSIONS: frozenset[str] = frozenset({
 CROSS_SCENE_DIMENSIONS: frozenset[str] = frozenset({
     "preference",
     "dietary_restriction",
+    # Stable self facts that are safe to use in another conversation window
+    # (the subject is the speaker, and sensitivity/redline checks still apply).
+    "birthday",
 })
 
 ASSERTION_MEMORY_TYPE = "assertion"
@@ -296,8 +335,13 @@ def normalize_assertion(raw: Any) -> dict[str, Any]:
     if not subject or not predicate or len(value) < 2:
         return {}
     polarity = normalize_polarity(raw.get("polarity"), value=value)
-    durability = clean_text(raw.get("durability"), 20).lower()
-    if durability not in {"stable", "situational"}:
+    raw_durability = clean_text(raw.get("durability"), 40).lower().replace("-", "_").replace(" ", "_")
+    explicit_tier = normalize_situational_tier(raw.get("situational_tier")) or normalize_situational_tier(raw_durability)
+    if explicit_tier:
+        durability = "situational"
+    elif raw_durability in {"stable", "situational"}:
+        durability = raw_durability
+    else:
         durability = "situational"
     refs = raw.get("refs")
     refs = [refs] if isinstance(refs, str) else refs
@@ -336,6 +380,11 @@ def normalize_assertion(raw: Any) -> dict[str, Any]:
         "refs": refs,
         "normalized_value": normalize_profile_value(value),
     }
+    if durability == "situational":
+        normalized_item["situational_tier"] = explicit_tier or classify_situational_tier(
+            value,
+            qualifier=qualifier,
+        )
     if epistemic_stance:
         normalized_item["epistemic_stance"] = epistemic_stance
     if about_who:
@@ -427,14 +476,25 @@ __all__ = [
     "ASSERTION_SENSITIVITIES",
     "CROSS_SCENE_DIMENSIONS",
     "EPISTEMIC_STANCES",
+    "NON_FACT_EPISTEMIC_STANCES",
+    "SPECULATIVE_EPISTEMIC_STANCES",
     "MAX_ASSERTIONS_PER_BATCH",
     "MULTI_VALUE_DIMENSIONS",
+    "EPHEMERAL_PROGRESS_TTL_HOURS",
+    "MULTI_DAY_SITUATIONAL_TTL_HOURS",
+    "SAME_DAY_ERRAND_TTL_HOURS",
     "SINGLE_VALUE_DIMENSIONS",
     "SITUATIONAL_ASSERTION_TTL_DAYS",
+    "SITUATIONAL_TIERS",
+    "SITUATIONAL_TIER_EPHEMERAL_PROGRESS",
+    "SITUATIONAL_TIER_MULTI_DAY",
+    "SITUATIONAL_TIER_SAME_DAY_ERRAND",
+    "SITUATIONAL_TIER_TTL_HOURS",
     "assertion_is_promotable",
     "assertion_is_short_term_visible",
     "cardinality_for",
     "claim_is_personal_fact",
+    "classify_situational_tier",
     "clean_assertion_value",
     "normalize_about_who",
     "normalize_assertion",
@@ -442,4 +502,6 @@ __all__ = [
     "normalize_epistemic_stance",
     "normalize_polarity",
     "normalize_predicate",
+    "normalize_situational_tier",
+    "situational_ttl_hours_for_tier",
 ]

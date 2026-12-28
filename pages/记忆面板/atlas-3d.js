@@ -17,7 +17,7 @@ const { BLOOM_SHADER_SOURCES, detectSoftwareRenderer, createGpuPipelineResources
 const {
   createInline3DLayoutWorker, packInterleavedPoints3D, buildVectorScene3D, buildGraphScene3D,
   buildVectorHoverFocus3D, applyVectorSelectionFast3D, appendProbeSilkInstances3D, updateClusterUniformBuffers3D,
-  collectTerritoryHullItems3D, measureDrawerOverlap3D, resolveFlyTarget3D, hitOffscreenCapsule3D, computeCamStamp3D,
+  collectTerritoryHullItems3D, measureDrawerOverlap3D, resolveFlyTarget3D, hitOffscreenCapsule3D, computeCamStamp3D, stepIdleDrift3D,
 } = G3;
 
 const { abs, min, max, sin, cos, atan2, hypot, sqrt, tan, exp, log2, round, PI } = Math;
@@ -140,18 +140,19 @@ export function create(options) {
     S.tDrX = ov.ox; S.tDrY = ov.oy; S.drawerRightPx = ov.rightPx; S.drawerBottomPx = ov.bottomPx;
     if (S.redM) { S.drX = S.tDrX; S.drY = S.tDrY; }
   }
+  let sz0 = 0;
   function resize(w, h, dpr, hudDpr) {
     S.w = max(200, round(w || S.w)); S.h = max(200, round(h || S.h));
-    const cap = S.w < 768 ? 1.5 : 2;
-    S.dpr = min(cap, dpr || S.dpr || 1);
-    const rawWinDpr = typeof window !== "undefined" && isFin(window.devicePixelRatio) ? window.devicePixelRatio : 0;
-    S.hudDpr = min(cap, max(S.dpr, hudDpr || rawWinDpr || S.dpr || 1));
-    const bw = round(S.w * S.dpr), bh = round(S.h * S.dpr);
-    canvas.width = bw; canvas.height = bh;
-    if (opts.hudCanvas) { opts.hudCanvas.width = round(S.w * S.hudDpr); opts.hudCanvas.height = round(S.h * S.hudDpr); }
+    const cap = S.w < 768 ? 1.5 : 2, rawDpr = typeof window !== "undefined" && isFin(window.devicePixelRatio) ? window.devicePixelRatio : 0;
+    S.dpr = min(cap, dpr || S.dpr || 1); S.hudDpr = min(cap, max(S.dpr, hudDpr || rawDpr || S.dpr || 1));
+    const bw = round(S.w * S.dpr), bh = round(S.h * S.dpr), ch = canvas.width !== bw || canvas.height !== bh, hc = opts.hudCanvas;
+    if (ch) { canvas.width = bw; canvas.height = bh; }
+    if (hc) { const hw = round(S.w * S.hudDpr), hh = round(S.h * S.hudDpr); if (hc.width !== hw || hc.height !== hh) { hc.width = hw; hc.height = hh; } }
     S.vp3[0] = S.w; S.vp3[1] = S.h; S.vp3[2] = S.dpr;
-    gl.viewport(0, 0, bw, bh); bloom.resize(bw, bh);
-    S.rect = null; updateDrawerOff(); pickGrid.invalidate(); hudEngine.invalidate({ fontDirty: false }); touchInteract(); wake();
+    if (ch || !sz0) { gl.viewport(0, 0, bw, bh); bloom.resize(bw, bh); sz0 = 1; }
+    S.rect = null; updateDrawerOff(); pickGrid.invalidate(); hudEngine.invalidate({ fontDirty: false }); touchInteract();
+    if (ch && S.lastMs > 0 && !S.disposed && !S.ctxLost) render(perfNow());
+    wake();
   }
   resize(S.w, S.h, S.dpr, opts.hudDpr);
 
@@ -241,7 +242,7 @@ export function create(options) {
     const drVel = abs(S.tDrX - S.drX) + abs(S.tDrY - S.drY);
     const glide = abs(S.velYaw) + abs(S.velPitch) + abs(S.velPanX) + abs(S.velPanY);
     if (S.fly || S.drag || vel > 1e-5 || drVel > 1e-4 || glide > 1e-4 || abs((S.nbOn ? 1 : 0) - S.nbA) > 1e-3 || abs((S.hullsOn ? 1 : 0) - S.hullA) > 1e-3 || S.hudSettle) return 1;
-    if (S.mode !== "vector" || !S.mot || S.redM) return 0;
+    if (!S.mot || S.redM) return 0;
     if (S.sel || S.hoveringHit) return S.clFrames.length > 1 ? 33 : 0;
     return 33;
   }
@@ -294,8 +295,8 @@ export function create(options) {
       const dm = S.redM ? 1 : 1 - exp(-max(dt, 0.016) * (S.mode === "graph" ? 13.5 : 10.5));
       S.yaw += (S.tYaw - S.yaw) * dm; S.pitch += (S.tPitch - S.pitch) * dm; S.dist += (S.tDist - S.dist) * dm;
       if (abs(S.tYaw - S.yaw) < 1e-6) S.yaw = S.tYaw; if (abs(S.tPitch - S.pitch) < 1e-6) S.pitch = S.tPitch; if (abs(S.tDist - S.dist) < 1e-6) S.dist = S.tDist;
-      if (S.mode === "vector" && S.mot && !S.redM && !S.drag && !S.hoveringHit && !S.sel) { const dy = dt * 0.013; S.yaw += dy; S.tYaw += dy; }
     }
+    stepIdleDrift3D(S, dt);
 
     const eye = camEye(), isL = !!(S.tokens && S.tokens.isLight) || S.starColorway === "archival_ivory";
     perspectiveMatrix(PI / 3.4, S.w / max(1, S.h), 0.02, 42, S.drX, S.drY, S.pMat);
@@ -500,7 +501,7 @@ export function create(options) {
   return {
     resize, render, needsFrame, batch, resetCamera: resetCam, saveCameraVantage: saveCamVantage, restoreCameraVantage: restoreCamVantage,
     hasSavedCameraVantage: () => !!S.savedCam,
-    isIdleOrbiting: () => { const now = S.lastMs > 0 ? S.lastMs : perfNow(); return S.mode === "vector" && !S.fly && !S.drag && abs(S.velYaw) < 1e-4 && abs(S.velPitch) < 1e-4 && (now - S.lastInteractMs > 1800); },
+    isIdleOrbiting: () => { const now = S.lastMs > 0 ? S.lastMs : perfNow(); return !S.fly && !S.drag && abs(S.velYaw) < 1e-4 && abs(S.velPitch) < 1e-4 && (now - S.lastInteractMs > 1800); },
     nudgeOrbit(dyaw, dpitch, ddist) { S.fly = null; touchInteract(); if (isFin(dyaw)) S.tYaw += dyaw; if (isFin(dpitch)) S.tPitch = clamp(S.tPitch + dpitch, -1.42, 1.42); if (isFin(ddist)) S.tDist = clamp(S.tDist * ddist, 0.1, 12); wake(); },
     setMotionEnabled(on) { S.mot = !!on; if (!S.mot) { S.tYaw = S.yaw; S.velYaw = S.velPitch = 0; } touchInteract(); wake(); },
     setReducedMotion(on) { S.redM = !!on; if (S.redM) { S.fly = null; S.tYaw = S.yaw; S.tPitch = S.pitch; S.tDist = S.dist; S.velYaw = S.velPitch = S.velPanX = S.velPanY = 0; S.nbA = S.nbOn ? 1 : 0; S.hullA = S.hullsOn ? 1 : 0; S.drX = S.tDrX; S.drY = S.tDrY; } hudEngine.invalidate(); touchInteract(); wake(); },

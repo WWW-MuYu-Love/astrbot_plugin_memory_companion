@@ -9,9 +9,23 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
+from .acl_explain import audience_block
 from .astrbot_compat import logger
+from .graph_ppr import (
+    DEFAULT_COVERAGE_SUFFICIENT_THRESHOLD,
+    DEFAULT_MAX_GRAPH_SLOTS,
+    DEFAULT_PPR_DAMPING,
+    DEFAULT_PPR_MAX_HOPS,
+    DEFAULT_PPR_MAX_ITERS,
+    GraphEdge,
+    GraphNode,
+    PPRDiffusionResult,
+    SparseGraphPPR,
+    match_seed_nodes,
+    posterior_coverage_fill,
+)
 from .identity import session_target_id
 from .latency import (
     MAX_MODEL_CALL_TIMEOUT_MS,
@@ -19,7 +33,13 @@ from .latency import (
     bounded_model_call_timeout_ms,
     exclude_model_call_wait,
 )
-from .memory_lifecycle import LifecycleScore, apply_lifecycle_score, evaluate_memory_lifecycle
+from .memory_lifecycle import (
+    LifecycleScore,
+    apply_lifecycle_score,
+    evaluate_memory_lifecycle,
+    is_memory_lifecycle_eligible,
+)
+from .memory_revision import memory_ref
 from .models import (
     MemoryRecord,
     SearchResult,
@@ -28,7 +48,22 @@ from .models import (
     is_memory_placeholder,
     memory_embedding_text,
     memory_embedding_text_hash,
+    utc_now,
 )
+from .evt_probe_pool import EVT_MIN_CORPUS_SIZE, get_cached_evt_probe_pool
+from .entity_vector_pool import (
+    GRAPH_WEIGHT_DEFAULT,
+    RelationalIntentAssessment,
+    ensure_entity_vector_pool,
+)
+from .multi_turn_window import (
+    MULTI_TURN_ASSOC_THRESHOLD,
+    MultiTurnWindowPlan,
+    build_multi_turn_window,
+    extract_window_search_terms,
+    score_candidates_across_turns,
+)
+from .sensitive_data import redact_sensitive_text
 from .profile_quality import PROFILE_MEMORY_TYPES, profile_quality_decision
 from .recall_trace import (
     QueryIntentProfile,
@@ -37,9 +72,13 @@ from .recall_trace import (
     build_stage_timings,
     compute_channel_agreement_bonus,
     detect_query_intent,
+    evaluate_evt_small_talk_gate,
 )
 from .source_surface import SURFACE_MIXED, SURFACE_UNKNOWN, row_source_surface, resolve_surface_weight
+from .scope_envelope import extract_specific_bot_ids
+from .score_fusion import DEFAULT_RRF_K, fuse_channel_scores
 
+from .scope_envelope import ScopeEnvelope
 from .store import MemoryStore
 from .time_intent import TimeIntent
 from .visibility import VisibilityPolicy
@@ -47,6 +86,13 @@ from .visibility import VisibilityPolicy
 
 _MMR_WHITESPACE_RE = re.compile(r"\s+")
 _MMR_LATIN_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+_DEDUPE_WHITESPACE_RE = _MMR_WHITESPACE_RE
+_DEDUPE_OFFLOAD_MIN_ITEMS = 32
+_DEDUPE_MAX_FUZZY_CANDIDATES = 120
+_DEDUPE_MAX_POSTING_LIST = 12
+_DEDUPE_MAX_FUZZY_COMPARISONS_PER_ITEM = 8
+_DEDUPE_MAX_TOTAL_FUZZY_COMPARISONS = 1024
+_DEDUPE_MAX_SHINGLE_CHARS = 360
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 #: Undeclared-but-valid surfaces already reported, so the warning fires once per
@@ -110,6 +156,10 @@ class _BreakerState:
     open_until: float = 0.0
     half_open_in_flight: bool = False
     trip_count: int = 0
+    last_reason: str = ""
+    last_error: str = ""
+    opened_at_wall: str = ""
+    provider_obj_id: int | None = None
 
 
 class RerankCircuitBreaker:
@@ -187,19 +237,29 @@ class RerankCircuitBreaker:
             if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
                 self._states.clear()
 
-    def is_open(self, provider_id: str, *, now: float | None = None) -> bool:
+    def _reset_if_reloaded(self, key: str, provider_obj_id: int | None) -> tuple[int | None, bool]:
+        obj_id = None if provider_obj_id is None or isinstance(provider_obj_id, bool) else int(provider_obj_id)
+        if obj_id is not None:
+            state = self._states.get(key)
+            if state is not None and state.provider_obj_id not in (None, obj_id):
+                self._states.pop(key, None)
+                return obj_id, True
+        return obj_id, False
+
+    def is_open(self, provider_id: str, *, now: float | None = None, provider_obj_id: int | None = None) -> bool:
         """Return True when ``provider_id`` is currently inside an open cooldown window."""
         key = clean_text(provider_id, 160) or "<auto>"
         current = time.monotonic() if now is None else float(now)
+        obj_id = None if provider_obj_id is None or isinstance(provider_obj_id, bool) else int(provider_obj_id)
         with self._lock:
             if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
                 return False
             state = self._states.get(key)
-            if state is None or state.open_until <= 0.0:
+            if state is None or state.open_until <= 0.0 or (obj_id is not None and state.provider_obj_id not in (None, obj_id)):
                 return False
             return current < state.open_until
 
-    def allow_request(self, provider_id: str, *, now: float | None = None) -> tuple[bool, bool]:
+    def allow_request(self, provider_id: str, *, now: float | None = None, provider_obj_id: int | None = None) -> tuple[bool, bool]:
         """Return ``(allowed, is_half_open_probe)`` for ``provider_id``."""
         key = clean_text(provider_id, 160) or "<auto>"
         current = time.monotonic() if now is None else float(now)
@@ -208,27 +268,24 @@ class RerankCircuitBreaker:
                 return True, False
             state = self._states.get(key)
             if state is None or state.open_until <= 0.0:
+                self._reset_if_reloaded(key, provider_obj_id)
                 return True, False
             if current < state.open_until:
+                if self._reset_if_reloaded(key, provider_obj_id)[1]:
+                    return True, False
                 return False, False
             if state.half_open_in_flight:
                 return False, False
             state.half_open_in_flight = True
             return True, True
 
-    def record_success(self, provider_id: str) -> None:
+    def record_success(self, provider_id: str, *, provider_obj_id: int | None = None) -> None:
         """Reset failure count and close the circuit after a successful response."""
         key = clean_text(provider_id, 160) or "<auto>"
         with self._lock:
             self._states.pop(key, None)
 
-    def record_failure(
-        self,
-        provider_id: str,
-        *,
-        is_probe: bool = False,
-        now: float | None = None,
-    ) -> None:
+    def record_failure(self, provider_id: str, *, is_probe: bool = False, now: float | None = None, provider_obj_id: int | None = None) -> None:
         """Record a transport/timeout/provider exception and trip cooldown when needed."""
         key = clean_text(provider_id, 160) or "<auto>"
         current = time.monotonic() if now is None else float(now)
@@ -236,13 +293,16 @@ class RerankCircuitBreaker:
             if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
                 self._states.pop(key, None)
                 return
+            obj_id, reloaded = self._reset_if_reloaded(key, provider_obj_id)
             state = self._states.get(key)
             if state is None:
                 state = _BreakerState()
                 self._states[key] = state
+            if obj_id is not None:
+                state.provider_obj_id = obj_id
             state.half_open_in_flight = False
             state.consecutive_failures += 1
-            if is_probe or state.consecutive_failures >= self.failure_threshold:
+            if (is_probe and not reloaded) or state.consecutive_failures >= self.failure_threshold:
                 state.trip_count += 1
                 scaled = self.cooldown_seconds * (self.backoff_factor ** max(0, state.trip_count - 1))
                 effective_cooldown = (
@@ -264,8 +324,274 @@ class RerankCircuitBreaker:
 ProviderCircuitBreaker = RerankCircuitBreaker
 
 
+class SummaryProviderCircuitBreaker(RerankCircuitBreaker):
+    """Per-provider cross-session circuit breaker for summary LLM calls.
+
+    - Normal transient failures (5xx/429/timeout) trip at ``failure_threshold``
+      (default 5) with exponential cooldown ``300s -> 900s -> 1800s`` and a
+      single half-open probe once cooldown elapses.
+    - Quota / billing exhaustion (HTTP 402 or structured quota error codes)
+      trips an immediate dedicated cooldown (>= 3600s) even on the first hit.
+    """
+
+    DEFAULT_FAILURE_THRESHOLD = 5
+    DEFAULT_COOLDOWN_SECONDS = 300.0
+    DEFAULT_MAX_COOLDOWN_SECONDS = 1800.0
+    DEFAULT_BACKOFF_FACTOR = 3.0
+    DEFAULT_QUOTA_COOLDOWN_SECONDS = 3600.0
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
+        cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+        max_cooldown_seconds: float = DEFAULT_MAX_COOLDOWN_SECONDS,
+        backoff_factor: float = DEFAULT_BACKOFF_FACTOR,
+    ) -> None:
+        super().__init__(
+            failure_threshold=failure_threshold,
+            cooldown_seconds=cooldown_seconds,
+            max_cooldown_seconds=max_cooldown_seconds,
+            backoff_factor=backoff_factor,
+        )
+
+    def configure(
+        self,
+        *,
+        failure_threshold: int,
+        cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+        max_cooldown_seconds: float | None = DEFAULT_MAX_COOLDOWN_SECONDS,
+    ) -> None:
+        """Update transient breaker thresholds while preserving active billing trips."""
+        with self._lock:
+            self.failure_threshold = self._normalize_threshold(failure_threshold)
+            self.cooldown_seconds = self._normalize_cooldown(cooldown_seconds)
+            norm_max = (
+                self._normalize_cooldown(max_cooldown_seconds)
+                if max_cooldown_seconds is not None
+                else self.cooldown_seconds
+            )
+            self.max_cooldown_seconds = (
+                max(self.cooldown_seconds, norm_max) if self.cooldown_seconds > 0.0 else 0.0
+            )
+            if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
+                for key in list(self._states):
+                    if self._states[key].last_reason != "quota_billing":
+                        self._states.pop(key, None)
+
+    def is_open(self, provider_id: str, *, now: float | None = None) -> bool:
+        key = clean_text(provider_id, 160) or "<auto>"
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            state = self._states.get(key)
+            if state is None or state.open_until <= 0.0:
+                return False
+            if (
+                state.last_reason != "quota_billing"
+                and (self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0)
+            ):
+                return False
+            return current < state.open_until
+
+    def allow_request(self, provider_id: str, *, now: float | None = None) -> tuple[bool, bool]:
+        key = clean_text(provider_id, 160) or "<auto>"
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            state = self._states.get(key)
+            if state is None or state.open_until <= 0.0:
+                return True, False
+            if (
+                state.last_reason != "quota_billing"
+                and (self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0)
+            ):
+                return True, False
+            if current < state.open_until:
+                return False, False
+            if state.half_open_in_flight:
+                return False, False
+            state.half_open_in_flight = True
+            return True, True
+
+    def remaining_seconds(self, provider_id: str, *, now: float | None = None) -> float:
+        key = clean_text(provider_id, 160) or "<auto>"
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            state = self._states.get(key)
+            if state is None or state.open_until <= current:
+                return 0.0
+            return max(0.0, state.open_until - current)
+
+    def record_transient_failure(
+        self,
+        provider_id: str,
+        *,
+        is_probe: bool = False,
+        error: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Record a transient failure and return the resulting breaker status."""
+        key = clean_text(provider_id, 160) or "<auto>"
+        current = time.monotonic() if now is None else float(now)
+        safe_error = clean_text(redact_sensitive_text(str(error or "")), 240)
+        with self._lock:
+            if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
+                existing = self._states.get(key)
+                if existing is not None and existing.last_reason != "quota_billing":
+                    self._states.pop(key, None)
+                return {
+                    "provider_id": key,
+                    "opened": False,
+                    "newly_opened": False,
+                    "remaining_seconds": 0,
+                    "consecutive_failures": 0,
+                    "trip_count": 0,
+                    "reason": "transient",
+                }
+            state = self._states.get(key)
+            if state is None:
+                state = _BreakerState()
+                self._states[key] = state
+            was_open = state.open_until > current
+            state.half_open_in_flight = False
+            state.consecutive_failures += 1
+            state.last_reason = "transient"
+            if safe_error:
+                state.last_error = safe_error
+            opened = False
+            if is_probe or state.consecutive_failures >= self.failure_threshold:
+                state.trip_count += 1
+                scaled = self.cooldown_seconds * (self.backoff_factor ** max(0, state.trip_count - 1))
+                effective_cooldown = (
+                    min(self.max_cooldown_seconds, scaled)
+                    if self.max_cooldown_seconds > 0.0
+                    else self.cooldown_seconds
+                )
+                state.open_until = current + effective_cooldown
+                state.opened_at_wall = utc_now()
+                opened = True
+            remaining = max(0, int(math.ceil(state.open_until - current))) if state.open_until > current else 0
+            return {
+                "provider_id": key,
+                "opened": opened or state.open_until > current,
+                "newly_opened": opened and not was_open,
+                "remaining_seconds": remaining,
+                "consecutive_failures": state.consecutive_failures,
+                "trip_count": state.trip_count,
+                "reason": state.last_reason,
+            }
+
+    def trip_immediate(
+        self,
+        provider_id: str,
+        *,
+        cooldown_seconds: float = DEFAULT_QUOTA_COOLDOWN_SECONDS,
+        reason: str = "quota_billing",
+        error: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Immediately open a provider circuit for a dedicated long cooldown."""
+        key = clean_text(provider_id, 160) or "<auto>"
+        current = time.monotonic() if now is None else float(now)
+        effective_cooldown = max(
+            self.DEFAULT_QUOTA_COOLDOWN_SECONDS,
+            self._normalize_cooldown(cooldown_seconds),
+        )
+        safe_reason = clean_text(reason, 60) or "quota_billing"
+        safe_error = clean_text(redact_sensitive_text(str(error or "")), 240)
+        with self._lock:
+            state = self._states.get(key)
+            if state is None:
+                state = _BreakerState()
+                self._states[key] = state
+            was_open = state.open_until > current
+            state.half_open_in_flight = False
+            state.consecutive_failures += 1
+            state.trip_count += 1
+            state.last_reason = safe_reason
+            if safe_error:
+                state.last_error = safe_error
+            state.open_until = max(state.open_until, current + effective_cooldown)
+            state.opened_at_wall = utc_now()
+            remaining = max(0, int(math.ceil(state.open_until - current)))
+            return {
+                "provider_id": key,
+                "opened": True,
+                "newly_opened": not was_open,
+                "remaining_seconds": remaining,
+                "consecutive_failures": state.consecutive_failures,
+                "trip_count": state.trip_count,
+                "reason": state.last_reason,
+            }
+
+    def status_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+        """Return a read-only diagnostic snapshot of all tracked summary providers."""
+        current = time.monotonic() if now is None else float(now)
+        providers: dict[str, dict[str, Any]] = {}
+        open_count = 0
+        half_open_count = 0
+        max_remaining = 0
+        reasons: set[str] = set()
+        with self._lock:
+            for key, state in self._states.items():
+                if (
+                    state.last_reason != "quota_billing"
+                    and (self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0)
+                ):
+                    continue
+                if state.open_until > current:
+                    prov_state = "circuit_open"
+                    remaining = max(1, int(math.ceil(state.open_until - current)))
+                    open_count += 1
+                    max_remaining = max(max_remaining, remaining)
+                    if state.last_reason:
+                        reasons.add(state.last_reason)
+                elif state.open_until > 0.0:
+                    prov_state = "half_open"
+                    remaining = 0
+                    half_open_count += 1
+                    if state.last_reason:
+                        reasons.add(state.last_reason)
+                else:
+                    prov_state = "closed"
+                    remaining = 0
+                if prov_state != "closed" or state.consecutive_failures > 0:
+                    providers[key] = {
+                        "state": prov_state,
+                        "reason": state.last_reason or "transient",
+                        "remaining_seconds": remaining,
+                        "consecutive_failures": int(state.consecutive_failures),
+                        "trip_count": int(state.trip_count),
+                        "half_open_in_flight": bool(state.half_open_in_flight),
+                        "opened_at": state.opened_at_wall,
+                        "last_error": state.last_error,
+                    }
+            threshold = self.failure_threshold
+            cooldown = self.cooldown_seconds
+            max_cooldown = self.max_cooldown_seconds
+        overall_state = (
+            "circuit_open"
+            if open_count > 0
+            else "half_open"
+            if half_open_count > 0
+            else "closed"
+        )
+        return {
+            "state": overall_state,
+            "open": open_count > 0,
+            "open_count": open_count,
+            "half_open_count": half_open_count,
+            "max_remaining_seconds": max_remaining,
+            "reasons": sorted(reasons),
+            "failure_threshold": threshold,
+            "cooldown_seconds": cooldown,
+            "max_cooldown_seconds": max_cooldown,
+            "providers": providers,
+        }
+
+
 class RetrievalEngine:
     DEFAULT_MATERIALIZE_LIMIT = 2000
+    DEFAULT_FTS_CANDIDATE_LIMIT = 1200
     MAX_BLOCKED_INDEX_PER_RULE = 5000
     # Recall sources that were selected because of the query itself. The
     # importance-priority and current-window scans are session state, not query
@@ -300,11 +626,15 @@ class RetrievalEngine:
         embedding_max_text_chars: int = 1200,
         current_window_candidate_limit: int = 600,
         keyword_fallback_min_fts_candidates: int = 80,
+        materialize_candidate_limit: int | None = None,
+        fts_candidate_limit: int | None = None,
         knowledge_graph_enabled: bool = True,
         knowledge_graph_expansion_limit: int = 12,
+        group_person_expansion_enabled: bool = False,
         private_topology_enabled: bool = True,
         group_topology_enabled: bool = True,
         usage_recorder: Any | None = None,
+        auth_status_observer: Any | None = None,
         relax_keyword_min_hits: bool = False,
         proactive_message_score_penalty: float = 1.0,
         dedupe_content_ratio: float = 0.0,
@@ -318,6 +648,17 @@ class RetrievalEngine:
         source_surface_names: Iterable[str] | None = None,
         bm25_k1: float = 1.2,
         bm25_b: float = 0.75,
+        graph_ppr_enabled: bool = True,
+        graph_ppr_damping: float = DEFAULT_PPR_DAMPING,
+        graph_ppr_max_iters: int = DEFAULT_PPR_MAX_ITERS,
+        graph_ppr_max_hops: int = DEFAULT_PPR_MAX_HOPS,
+        graph_ppr_max_slots: int = DEFAULT_MAX_GRAPH_SLOTS,
+        graph_ppr_coverage_threshold: float = DEFAULT_COVERAGE_SUFFICIENT_THRESHOLD,
+        mad_rrf_fusion_enabled: bool = True,
+        mad_rrf_blend: float = 0.35,
+        mad_rrf_k: int = DEFAULT_RRF_K,
+        multi_turn_window_enabled: bool = True,
+        csls_hubness_enabled: bool = True,
     ):
         self.store = store
         self.policy = policy
@@ -352,6 +693,16 @@ class RetrievalEngine:
         self.embedding_weight = max(0.0, min(2.0, float(embedding_weight or 0.0)))
         self.embedding_timeout_ms = bounded_model_call_timeout_ms(embedding_timeout_ms)
         self.embedding_max_text_chars = max(200, int(embedding_max_text_chars or 1200))
+        self._materialize_candidate_limit_override = (
+            max(200, min(5000, int(materialize_candidate_limit)))
+            if materialize_candidate_limit is not None
+            else None
+        )
+        self.fts_candidate_limit = (
+            max(100, min(5000, int(fts_candidate_limit)))
+            if fts_candidate_limit is not None
+            else self.DEFAULT_FTS_CANDIDATE_LIMIT
+        )
         self.current_window_candidate_limit = max(1, int(current_window_candidate_limit or 600))
         self.keyword_fallback_min_fts_candidates = max(
             0,
@@ -359,16 +710,23 @@ class RetrievalEngine:
         )
         self.knowledge_graph_enabled = bool(knowledge_graph_enabled)
         self.knowledge_graph_expansion_limit = max(0, int(knowledge_graph_expansion_limit or 0))
+        self.group_person_expansion_enabled = bool(group_person_expansion_enabled)
         self.private_topology_enabled = bool(private_topology_enabled)
         self.group_topology_enabled = bool(group_topology_enabled)
         self.usage_recorder = usage_recorder if callable(usage_recorder) else None
+        self.auth_status_observer = auth_status_observer if callable(auth_status_observer) else None
         # relax_keyword_min_hits=False 时词法复核 min_hits 与历史版本完全一致；
         # 开启后把 temporal_aggregate/exact_phrases/长词 分支的 min_hits 降到 1，
         # 让语义相关但关键词不重叠的候选更容易通过词法复核。
         self.relax_keyword_min_hits = bool(relax_keyword_min_hits)
         # proactive_message_score_penalty：proactive_message（主动消息原文）类记忆的评分乘数。
         # 1.0=不降权（历史行为）；<1.0 降权；0=完全排除。
-        self.proactive_message_score_penalty = max(0.0, min(1.0, float(proactive_message_score_penalty or 1.0)))
+        raw_proactive_penalty = (
+            1.0
+            if proactive_message_score_penalty is None
+            else float(proactive_message_score_penalty)
+        )
+        self.proactive_message_score_penalty = max(0.0, min(1.0, raw_proactive_penalty))
         # dedupe_content_ratio：检索结果内容级去重阈值（规范化文本 difflib ratio）。
         # 0.0=关闭（历史行为）；>0 时同主题高相似候选只保留评分最高的一条。
         self.dedupe_content_ratio = max(0.0, min(1.0, float(dedupe_content_ratio or 0.0)))
@@ -423,11 +781,29 @@ class RetrievalEngine:
         # 长文档会靠「什么词都有」占便宜，所以默认 b=0.75。
         self.bm25_k1 = max(0.0, min(8.0, float(bm25_k1 if bm25_k1 is not None else 1.2)))
         self.bm25_b = max(0.0, min(1.0, float(bm25_b if bm25_b is not None else 0.75)))
+        self.graph_ppr_enabled = bool(graph_ppr_enabled)
+        self.graph_ppr_damping = max(0.05, min(0.98, float(graph_ppr_damping or DEFAULT_PPR_DAMPING)))
+        self.graph_ppr_max_iters = max(1, min(30, int(graph_ppr_max_iters or DEFAULT_PPR_MAX_ITERS)))
+        self.graph_ppr_max_hops = max(1, min(5, int(graph_ppr_max_hops or DEFAULT_PPR_MAX_HOPS)))
+        self.graph_ppr_max_slots = max(0, min(4, int(graph_ppr_max_slots if graph_ppr_max_slots is not None else DEFAULT_MAX_GRAPH_SLOTS)))
+        self.graph_ppr_coverage_threshold = max(
+            0.1,
+            min(1.0, float(graph_ppr_coverage_threshold if graph_ppr_coverage_threshold is not None else DEFAULT_COVERAGE_SUFFICIENT_THRESHOLD)),
+        )
+        self.mad_rrf_fusion_enabled = bool(mad_rrf_fusion_enabled)
+        self.mad_rrf_blend = max(0.0, min(1.0, float(mad_rrf_blend if mad_rrf_blend is not None else 0.35)))
+        self.mad_rrf_k = max(1, int(mad_rrf_k or DEFAULT_RRF_K))
+        self.multi_turn_window_enabled = bool(multi_turn_window_enabled)
+        self.csls_hubness_enabled = bool(csls_hubness_enabled)
+        self.last_ppr_trace: dict[str, Any] = {}
+        self._last_ppr_result: PPRDiffusionResult | None = None
+        self._last_ppr_seed_labels: list[str] = []
         self._rank_path_info: dict[str, Any] = {}
         self.last_blocked_index: dict[str, list[dict[str, str]]] = {}
         self._stage_timings_raw: dict[str, float] = {}
         self.last_stage_timings_ms: dict[str, float] = {}
         self.last_intent_profile: dict[str, Any] = {}
+        self.last_evt_gate: dict[str, Any] | None = None
         # haystack 缓存：同一 (memory.id, updated_at) 在一次召回内会被
         # _term_document_stats/_score/MMR features 多次重建，按键复用可省去
         # 重复的字段拼接与 lower()。以锁保护以便在线程池中安全访问。
@@ -441,12 +817,25 @@ class RetrievalEngine:
             "path": "basic",
             "provider_id": self.rerank_provider_id,
             "reason": "not_started",
+            "rerank_applied": False,
             "embedding_enabled": self.embedding_enabled,
             "embedding_provider_id": self.embedding_provider_id,
             "embedding_reason": "not_started",
             "private_topology_enabled": self.private_topology_enabled,
             "group_topology_enabled": self.group_topology_enabled,
         }
+
+    @property
+    def materialize_candidate_limit(self) -> int:
+        if self._materialize_candidate_limit_override is None:
+            return max(1, int(self.DEFAULT_MATERIALIZE_LIMIT))
+        # Keep test monkeypatching of RetrievalEngine.DEFAULT_MATERIALIZE_LIMIT working.
+        if (
+            int(type(self).DEFAULT_MATERIALIZE_LIMIT) != 2000
+            and self._materialize_candidate_limit_override == 2000
+        ):
+            return max(1, int(type(self).DEFAULT_MATERIALIZE_LIMIT))
+        return self._materialize_candidate_limit_override
 
     async def search(
         self,
@@ -455,14 +844,25 @@ class RetrievalEngine:
         top_k: int = 6,
         *,
         time_intent: TimeIntent | None = None,
+        recent_turns: Sequence[str] | None = None,
     ) -> list[SearchResult]:
-        results, _blocked = await self.search_with_diagnostics(query, ctx, top_k, time_intent=time_intent)
+        if recent_turns:
+            results, _blocked = await self.search_with_diagnostics(
+                query, ctx, top_k, time_intent=time_intent, recent_turns=recent_turns
+            )
+        else:
+            results, _blocked = await self.search_with_diagnostics(
+                query, ctx, top_k, time_intent=time_intent
+            )
         return results
 
     async def revalidate_cached_results(
         self,
         results: list[SearchResult],
         ctx: SessionContext,
+        *,
+        private_slots: bool = False,
+        association_policy: dict[str, Any] | None = None,
     ) -> list[SearchResult]:
         """Refresh cached rows and re-run current visibility and ACL checks."""
         memory_ids = [
@@ -471,15 +871,27 @@ class RetrievalEngine:
         ]
         current = await self.store.get_memories_by_ids([memory_id for memory_id in memory_ids if memory_id])
         acl_state = await self._acl_state() if self.policy.enable_acl_rules else self._empty_acl_state()
+        ctx_env = ScopeEnvelope.from_context(ctx)
         validated: list[SearchResult] = []
         for item, memory_id in zip(results or [], memory_ids):
             memory = current.get(memory_id)
             if memory is None:
                 continue
-            visible_reason, blocked_reason = self._search_visibility_reason(memory, ctx, acl_state)
+            visible_reason, blocked_reason = self._search_visibility_reason(
+                memory, ctx, acl_state, ctx_env=ctx_env
+            )
             if not visible_reason or blocked_reason:
                 continue
+            association = item.reason.startswith("slot=memory_association;")
+            if private_slots:
+                if association != self.is_other_group_memory(memory, ctx):
+                    continue
+                if association and memory_ref(item.memory) != memory_ref(memory):
+                    continue
             item.memory = memory
+            if private_slots and association:
+                if await self._select_private_association([item], ctx, association_policy) is None:
+                    continue
             validated.append(item)
         return validated
 
@@ -492,6 +904,7 @@ class RetrievalEngine:
         memory_ids = [clean_text(item.get("id"), 120) for item in blocked if isinstance(item, dict)]
         current = await self.store.get_memories_by_ids([memory_id for memory_id in memory_ids if memory_id])
         acl_state = await self._acl_state() if self.policy.enable_acl_rules else self._empty_acl_state()
+        ctx_env = ScopeEnvelope.from_context(ctx)
         validated: list[dict[str, Any]] = []
         for item in blocked or []:
             if not isinstance(item, dict):
@@ -503,7 +916,9 @@ class RetrievalEngine:
             memory = current.get(memory_id)
             if memory is None:
                 continue
-            visible_reason, blocked_reason = self._search_visibility_reason(memory, ctx, acl_state)
+            visible_reason, blocked_reason = self._search_visibility_reason(
+                memory, ctx, acl_state, ctx_env=ctx_env
+            )
             if not visible_reason or blocked_reason:
                 continue
             validated.append({**item, "content": clean_text(memory.content, 240)})
@@ -538,6 +953,9 @@ class RetrievalEngine:
             "private_pair_not_current_private",
             "other_private_pair",
             "other_group_public",
+            "other_group_audience",
+            "cross_window_sensitive",
+            "group_private_memory_actor_not_current_sender",
             "other_bot_owner",
             "ambiguous_bot_owner",
             "not_visible",
@@ -569,6 +987,8 @@ class RetrievalEngine:
         channel.
         """
         acl_state = await self._acl_state() if self.policy.enable_acl_rules else self._empty_acl_state()
+        ctx_env = ScopeEnvelope.from_context(ctx)
+        admin_read_all = bool(getattr(self.policy, "admin_read_all", False))
         visible: list[SearchResult] = []
         blocked: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -589,14 +1009,25 @@ class RetrievalEngine:
                     }
                 )
                 continue
-            explicit_person_link = self.policy.explicit_person_link_matches(memory, ctx)
+            record_env, specific_bot_ids = ScopeEnvelope.from_record_with_bot_ids(memory)
+            explicit_person_link = self.policy.explicit_person_link_matches(
+                memory,
+                ctx,
+                record_env=record_env,
+                ctx_env=ctx_env,
+            )
             # One question, one answer: cross-platform candidates survive only
             # when the platform difference is backed by explicit identity
             # evidence (see VisibilityPolicy.platform_identity_allows). Admin
             # full-library diagnostics bypass platform and bot-owner gates here
             # just as VisibilityPolicy.is_visible() does.
-            if not bool(getattr(self.policy, "admin_read_all", False)):
-                if not self.policy.platform_identity_allows(memory, ctx):
+            if not admin_read_all:
+                if not self.policy.platform_identity_allows(
+                    memory,
+                    ctx,
+                    record_env=record_env,
+                    ctx_env=ctx_env,
+                ):
                     blocked.append(
                         {
                             "id": memory_id,
@@ -607,7 +1038,13 @@ class RetrievalEngine:
                         }
                     )
                     continue
-                owner_visible, owner_reason = self.policy._bot_owner_visible(memory, ctx)
+                owner_visible, owner_reason = self.policy._bot_owner_visible(
+                    memory,
+                    ctx,
+                    record_env=record_env,
+                    ctx_env=ctx_env,
+                    specific_bot_ids=specific_bot_ids,
+                )
                 if not owner_visible and not explicit_person_link:
                     reason_text = clean_text(owner_reason or "other_bot_owner", 180)
                     blocked.append(
@@ -621,7 +1058,13 @@ class RetrievalEngine:
                     )
                     continue
             visibility_reason, blocked_reason = self._search_visibility_reason(
-                memory, ctx, acl_state, include_core_memory=include_core_memory,
+                memory,
+                ctx,
+                acl_state,
+                include_core_memory=include_core_memory,
+                ctx_env=ctx_env,
+                record_env=record_env,
+                specific_bot_ids=specific_bot_ids,
             )
             if not visibility_reason:
                 reason_text = clean_text(blocked_reason or "not_visible", 180)
@@ -660,17 +1103,16 @@ class RetrievalEngine:
         *,
         time_intent: TimeIntent | None = None,
         target_filter: Any = None,
+        recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
         total_started = time.perf_counter()
         self.start_latency_budget()
+        rank_kwargs: dict[str, Any] = {"time_intent": time_intent}
         if target_filter is not None:
-            results, blocked = await self._rank_candidates(
-                query, ctx, time_intent=time_intent, target_filter=target_filter
-            )
-        else:
-            results, blocked = await self._rank_candidates(
-                query, ctx, time_intent=time_intent
-            )
+            rank_kwargs["target_filter"] = target_filter
+        if recent_turns:
+            rank_kwargs["recent_turns"] = recent_turns
+        results, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
         rerank_started = time.perf_counter()
         results = await self._maybe_rerank_results(query, results, max(1, int(top_k or 1)))
         rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
@@ -678,7 +1120,7 @@ class RetrievalEngine:
         # relax：内容级去重（规范化文本 difflib ratio >= 阈值时只留评分最高者）。
         # 默认 0.0 关闭，行为与历史版本完全一致；MMR 多样化仍然保留。
         if self.dedupe_content_ratio > 0:
-            results = self._dedupe_by_content(results, self.dedupe_content_ratio)
+            results = await self._dedupe_by_content_async(results, self.dedupe_content_ratio)
         results = await self._mmr_diversify_async(results, max(1, int(top_k or 1)))
         selected = results[: max(1, int(top_k or 1))]
         selected, mutable_blocked = self._collapse_mutable_fact_results(
@@ -689,6 +1131,13 @@ class RetrievalEngine:
         selected, source_blocked = self._collapse_redundant_source_results(selected)
         blocked.extend(source_blocked)
         self._append_blocked_index_items(source_blocked, default_stage="scoring")
+        selected = await self._apply_posterior_graph_fill(
+            query,
+            ctx,
+            selected,
+            top_k=max(1, int(top_k or 1)),
+            time_intent=time_intent,
+        )
         budget_ms = (time.perf_counter() - budget_started) * 1000.0
         self._finalize_stage_timings(
             rerank_ms=rerank_ms,
@@ -696,6 +1145,54 @@ class RetrievalEngine:
             total_ms=(time.perf_counter() - total_started) * 1000.0,
         )
         return selected, blocked
+
+    @staticmethod
+    def is_other_group_memory(memory: MemoryRecord, ctx: SessionContext) -> bool:
+        return (
+            memory.scope == "group"
+            and memory.visibility == "group_public"
+            and not VisibilityPolicy.speaker_participated_in_group_memory(memory, ctx)
+        )
+
+    async def _select_private_association(
+        self,
+        candidates: Iterable[SearchResult],
+        ctx: SessionContext,
+        policy: dict[str, Any] | None,
+    ) -> SearchResult | None:
+        if not policy or not policy["enabled"] or ctx.strict_session_only:
+            return None
+        checked: set[tuple[str, str]] = set()
+        for item in candidates:
+            memory = item.memory
+            window = (memory.group_id, memory.session_id)
+            if (
+                not memory.group_id
+                or not memory.session_id
+                or window in checked
+                or memory.group_id in policy["denied_groups"]
+                or not VisibilityPolicy.public_group_participants(memory)
+                or VisibilityPolicy.is_cross_window_sensitive(memory, strict_group_private=True)
+                or not evaluate_memory_lifecycle(memory, ctx).eligible
+            ):
+                continue
+            if memory.group_id in policy["allowed_groups"]:
+                return item
+            checked.add(window)
+            if await self.store.has_group_participation(ctx, memory):
+                return item
+        return None
+
+    def _association_matches_topic(self, item: SearchResult, terms: list[str]) -> bool:
+        # Use the normal scorer's thresholded semantic channel. A single common
+        # bigram from a contextual or time-window query is weak evidence.
+        if not terms:
+            return False
+        if "vector" in (item.score_breakdown or {}).get("channels", ()):
+            return True
+        haystack = self._haystack(item.memory)
+        matched = [term for term in terms if not term.isdigit() and term in haystack]
+        return len(matched) >= 2 or any(len(term) >= 3 for term in matched)
 
     async def search_by_slots(
         self,
@@ -706,18 +1203,34 @@ class RetrievalEngine:
         total_limit: int = 6,
         time_intent: TimeIntent | None = None,
         capped_slots: set[str] | None = None,
+        association_policy: dict[str, Any] | None = None,
         target_filter: Any = None,
+        recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, Any]], dict[str, list[SearchResult]]]:
         total_started = time.perf_counter()
         self.start_latency_budget()
+        rank_kwargs: dict[str, Any] = {"time_intent": time_intent}
         if target_filter is not None:
-            ranked, blocked = await self._rank_candidates(
-                query, ctx, time_intent=time_intent, target_filter=target_filter
-            )
-        else:
-            ranked, blocked = await self._rank_candidates(
-                query, ctx, time_intent=time_intent
-            )
+            rank_kwargs["target_filter"] = target_filter
+        if recent_turns:
+            rank_kwargs["recent_turns"] = recent_turns
+        ranked, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
+        private_slots = (
+            ctx.scope == "private"
+            and target_filter is None
+            and not self.policy.admin_read_all
+            and self.policy.allow_group_public_in_private
+        )
+        associations: list[SearchResult] = []
+        if private_slots:
+            # Keep third-party rows out of reranking, MMR and every normal slot.
+            primary: list[SearchResult] = []
+            for item in ranked:
+                if self.is_other_group_memory(item.memory, ctx):
+                    associations.append(item)
+                else:
+                    primary.append(item)
+            ranked = primary
         total = max(1, int(total_limit or 1))
         rerank_started = time.perf_counter()
         ranked = await self._maybe_rerank_results(query, ranked, total)
@@ -726,6 +1239,10 @@ class RetrievalEngine:
         ranked = await self._mmr_diversify_async(ranked, min(len(ranked), max(total * 6, 24)))
         allow_profile_fallback = self._query_allows_profile_fallback(query)
         block_profile_retrieval = self._query_blocks_profile_retrieval(query)
+        target_person_profile_fallback = bool(
+            target_filter is not None
+            and clean_text(getattr(target_filter, "user_id", ""), 160)
+        )
 
         def selectable_for_slot(item: SearchResult, slot: str) -> bool:
             if slot != "user_profile":
@@ -733,9 +1250,20 @@ class RetrievalEngine:
             memory_type = clean_text(
                 getattr(item.memory, "memory_type", ""), 80
             ).lower()
+            result_reason = clean_text(getattr(item, "reason", ""), 1600).lower()
+            if (
+                "group_current_speaker_profile_fallback" in result_reason
+                or "group_shareable_stable_fallback" in result_reason
+            ):
+                return True
             if memory_type in PROFILE_MEMORY_TYPES and block_profile_retrieval:
                 return False
             if allow_profile_fallback:
+                return True
+            if (
+                target_person_profile_fallback
+                and "target_person_subpool_fallback" in result_reason
+            ):
                 return True
             return (
                 memory_type not in PROFILE_MEMORY_TYPES
@@ -842,6 +1370,30 @@ class RetrievalEngine:
         selected, source_blocked, slot_map = self._collapse_redundant_source_slots(selected, slot_map)
         blocked.extend(source_blocked)
         self._append_blocked_index_items(source_blocked, default_stage="scoring")
+        before_fill_ids = {item.memory.id for item in selected}
+        selected = await self._apply_posterior_graph_fill(
+            query,
+            ctx,
+            selected,
+            top_k=total,
+            time_intent=time_intent,
+        )
+        if private_slots:
+            selected = [item for item in selected if not self.is_other_group_memory(item.memory, ctx)]
+        for item in selected:
+            if item.memory.id not in before_fill_ids:
+                fill_slot = self._slot_for_memory(item.memory, ctx)
+                item.reason = self._with_slot_reason(item.reason, fill_slot)
+                slot_map.setdefault(fill_slot, []).append(item)
+        # Only an unused place after graph fill can become an anonymous hint.
+        if associations and len(selected) < total and slot_limits.get("memory_association", 0) > 0:
+            terms = self._terms(query)
+            matches = (item for item in associations if self._association_matches_topic(item, terms))
+            association = await self._select_private_association(matches, ctx, association_policy)
+            if association is not None:
+                association.reason = self._with_slot_reason(association.reason, "memory_association")
+                slot_map["memory_association"] = [association]
+                selected.append(association)
         selected_ids = {item.memory.id for item in selected}
         slot_capped: list[dict[str, Any]] = []
         for slot in sorted(slot_limits):
@@ -992,6 +1544,7 @@ class RetrievalEngine:
                 "path": "basic",
                 "provider_id": self.rerank_provider_id,
                 "reason": "no_candidates",
+                "rerank_applied": False,
                 "candidate_count": 0,
                 **self._rank_path_info,
             }
@@ -1002,6 +1555,7 @@ class RetrievalEngine:
                 "path": "basic",
                 "provider_id": self.rerank_provider_id,
                 "reason": "mode_basic",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 **self._rank_path_info,
             }
@@ -1014,6 +1568,7 @@ class RetrievalEngine:
                 "path": "fallback_basic",
                 "provider_id": self.rerank_provider_id,
                 "reason": "latency_budget_spent",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 **self._rank_path_info,
             }
@@ -1025,6 +1580,7 @@ class RetrievalEngine:
                 "path": path,
                 "provider_id": self.rerank_provider_id,
                 "reason": "no_rerank_provider",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 **self._rank_path_info,
             }
@@ -1038,6 +1594,7 @@ class RetrievalEngine:
                 "path": path,
                 "provider_id": self.rerank_provider_id,
                 "reason": "rerank_skipped_empty_query",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 **self._rank_path_info,
             }
@@ -1064,6 +1621,7 @@ class RetrievalEngine:
                 "path": path,
                 "provider_id": self.rerank_provider_id,
                 "reason": "rerank_skipped_no_valid_documents",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 "rerank_pool": 0,
                 "rerank_filtered": filtered_count,
@@ -1073,15 +1631,18 @@ class RetrievalEngine:
             return ranked
         breaker = getattr(self, "rerank_circuit_breaker", None)
         provider_key = self.rerank_provider_id or "<auto>"
+        rerank_obj_id = id(self.rerank_provider) if self.rerank_provider is not None else None
+        self._notify_auth("rerank", provider_key, self.rerank_provider, reload_check_only=True)
         is_probe = False
         if breaker is not None:
-            allowed, is_probe = breaker.allow_request(provider_key)
+            allowed, is_probe = breaker.allow_request(provider_key, provider_obj_id=rerank_obj_id)
             if not allowed:
                 self.last_path_info = {
                     "mode": self.retrieval_mode,
                     "path": "fallback_basic",
                     "provider_id": self.rerank_provider_id,
                     "reason": "rerank_circuit_open",
+                    "rerank_applied": False,
                     "candidate_count": len(ranked),
                     "rerank_pool": len(rerank_pool),
                     "rerank_filtered": filtered_count,
@@ -1093,18 +1654,21 @@ class RetrievalEngine:
         try:
             rerank_resp = await self._call_rerank_provider(query_text, documents)
             reranked = self._apply_rerank_response(rerank_resp, rerank_pool)
+            self._notify_auth("rerank", provider_key, self.rerank_provider)
             if breaker is not None:
-                breaker.record_success(provider_key)
+                breaker.record_success(provider_key, provider_obj_id=rerank_obj_id)
                 probe_settled = True
         except Exception as error:
+            self._notify_auth("rerank", provider_key, self.rerank_provider, error=error)
             if breaker is not None:
-                breaker.record_failure(provider_key, is_probe=is_probe)
+                breaker.record_failure(provider_key, is_probe=is_probe, provider_obj_id=rerank_obj_id)
                 probe_settled = True
             self.last_path_info = {
                 "mode": self.retrieval_mode,
                 "path": "fallback_basic",
                 "provider_id": self.rerank_provider_id,
                 "reason": f"rerank_error:{type(error).__name__}:{clean_text(error, 160)}",
+                "rerank_applied": False,
                 "rerank_error_type": type(error).__name__,
                 "rerank_timeout_ms": self.rerank_timeout_ms,
                 "candidate_count": len(ranked),
@@ -1124,6 +1688,7 @@ class RetrievalEngine:
                 "path": "fallback_basic",
                 "provider_id": self.rerank_provider_id,
                 "reason": "rerank_empty_response",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 "rerank_pool": len(rerank_pool),
                 "rerank_filtered": filtered_count,
@@ -1187,6 +1752,7 @@ class RetrievalEngine:
             "path": "rerank",
             "provider_id": self.rerank_provider_id or "<auto>",
             "reason": "rerank_applied",
+            "rerank_applied": True,
             "candidate_count": len(ranked),
             "rerank_pool": len(rerank_pool),
             "rerank_filtered": filtered_count,
@@ -1592,44 +2158,207 @@ class RetrievalEngine:
         tail = [item for item in ranked if id(item) not in selected_ids]
         return [*selected, *tail]
 
-    def _dedupe_by_content(self, ranked: list[SearchResult], ratio_threshold: float) -> list[SearchResult]:
+    @staticmethod
+    def _content_dedupe_shingles(text: str) -> set[str]:
+        """Build character trigrams for fast candidate pre-filtering."""
+        sample = text if len(text) <= _DEDUPE_MAX_SHINGLE_CHARS else text[:_DEDUPE_MAX_SHINGLE_CHARS]
+        length = len(sample)
+        if length < 4:
+            return set()
+        return {sample[i : i + 3] for i in range(length - 2)}
+
+    async def _dedupe_by_content_async(
+        self,
+        ranked: list[SearchResult],
+        ratio_threshold: float,
+    ) -> list[SearchResult]:
+        """Run content deduplication off the event loop for non-trivial candidate pools."""
+        if len(ranked) < 2 or ratio_threshold <= 0:
+            return ranked
+        if len(ranked) < _DEDUPE_OFFLOAD_MIN_ITEMS:
+            return self._dedupe_by_content(ranked, ratio_threshold)
+        return await asyncio.to_thread(
+            self._dedupe_by_content,
+            list(ranked),
+            ratio_threshold,
+        )
+
+    def _dedupe_by_content(
+        self,
+        ranked: list[SearchResult],
+        ratio_threshold: float,
+        *,
+        max_fuzzy_candidates: int = _DEDUPE_MAX_FUZZY_CANDIDATES,
+    ) -> list[SearchResult]:
         """Collapse near-identical memory contents, keeping the highest-scoring one.
 
-        Compares normalized (whitespace-stripped) content with difflib ratio.
-        Enabled only when dedupe_content_ratio > 0 (default off, historical behavior).
+        Precomputes whitespace-stripped text once, short-circuits exact duplicates
+        across the entire pool in O(1), and restricts fuzzy ``SequenceMatcher``
+        comparisons to the top ``max_fuzzy_candidates`` (default 120) entries
+        using exact length-ratio pruning, a stop-shingle-bounded character-trigram
+        inverted index, and ``quick_ratio`` while preserving original slot order
+        for higher-scoring replacements.
         """
         if len(ranked) < 2 or ratio_threshold <= 0:
             return ranked
         import difflib
 
-        def norm(text: str) -> str:
-            return re.sub(r"\s+", "", text or "")
+        threshold = min(1.0, float(ratio_threshold))
+        exact_only = threshold >= 1.0
+        use_shingle_index = not exact_only and threshold > 0.45
+        fuzzy_limit = max(0, int(max_fuzzy_candidates or 0))
+        min_jaccard = max(0.15, (2.5 * threshold) - 1.65) if use_shingle_index else 0.0
 
         kept: list[SearchResult] = []
-        for item in ranked:
-            content = norm(item.memory.content)
+        kept_texts: list[str] = []
+        kept_lens: list[int] = []
+        kept_shingles: list[set[str]] = []
+        exact_index: dict[str, int] = {}
+        # ``None`` marks a saturated boilerplate shingle skipped in O(1).
+        shingle_postings: dict[str, list[int] | None] = {}
+        short_indices: list[int] = []
+        total_fuzzy_checks = 0
+        ws_sub = _DEDUPE_WHITESPACE_RE.sub
+        _MISSING: Any = object()
+
+        def _index_kept(idx: int, content: str, length: int, shingles: set[str]) -> None:
+            exact_index[content] = idx
+            if not use_shingle_index or idx >= fuzzy_limit:
+                return
+            if length < 4:
+                short_indices.append(idx)
+                return
+            for shingle in shingles:
+                posting = shingle_postings.get(shingle, _MISSING)
+                if posting is _MISSING:
+                    shingle_postings[shingle] = [idx]
+                elif posting is not None:
+                    if len(posting) >= _DEDUPE_MAX_POSTING_LIST:
+                        shingle_postings[shingle] = None
+                    else:
+                        posting.append(idx)
+
+        for rank_pos, item in enumerate(ranked):
+            raw_content = getattr(item.memory, "content", "") or ""
+            content = ws_sub("", raw_content)
             if not content:
+                if rank_pos < fuzzy_limit:
+                    kept_texts.append("")
+                    kept_lens.append(0)
+                    kept_shingles.append(set())
                 kept.append(item)
                 continue
-            duplicate_of = None
-            for other in kept:
-                other_content = norm(other.memory.content)
-                if not other_content:
-                    continue
-                try:
-                    ratio = difflib.SequenceMatcher(None, content, other_content).ratio()
-                except Exception:
-                    ratio = 0.0
-                if ratio >= ratio_threshold:
-                    duplicate_of = other
-                    break
-            if duplicate_of is None:
+
+            dup_idx = exact_index.get(content)
+            if dup_idx is not None:
+                if (item.score or 0.0) > (kept[dup_idx].score or 0.0):
+                    kept[dup_idx] = item
+                continue
+
+            # Tail items beyond the fuzzy head only participate in O(1) exact dedup.
+            if exact_only or rank_pos >= fuzzy_limit:
+                exact_index[content] = len(kept)
                 kept.append(item)
-            elif (item.score or 0.0) > (duplicate_of.score or 0.0):
+                continue
+
+            if not kept:
+                length = len(content)
+                shingles = self._content_dedupe_shingles(content) if use_shingle_index else set()
+                kept.append(item)
+                kept_texts.append(content)
+                kept_lens.append(length)
+                kept_shingles.append(shingles)
+                _index_kept(0, content, length, shingles)
+                continue
+
+            length = len(content)
+            shingles = self._content_dedupe_shingles(content) if use_shingle_index else set()
+            matched_idx: int | None = None
+
+            if total_fuzzy_checks < _DEDUPE_MAX_TOTAL_FUZZY_COMPARISONS:
+                candidates: list[int]
+                if use_shingle_index:
+                    if length < 4:
+                        candidates = short_indices
+                    else:
+                        hit_counts: dict[int, int] = {}
+                        for shingle in shingles:
+                            posting = shingle_postings.get(shingle)
+                            if not posting:
+                                continue
+                            for kept_idx in posting:
+                                hit_counts[kept_idx] = hit_counts.get(kept_idx, 0) + 1
+                        if hit_counts:
+                            min_hits = 2 if len(shingles) >= 10 else 1
+                            filtered_hits = (
+                                [pair for pair in hit_counts.items() if pair[1] >= min_hits]
+                                if min_hits > 1
+                                else list(hit_counts.items())
+                            )
+                            if len(filtered_hits) > _DEDUPE_MAX_FUZZY_COMPARISONS_PER_ITEM:
+                                filtered_hits.sort(key=lambda pair: (-pair[1], pair[0]))
+                                filtered_hits = filtered_hits[:_DEDUPE_MAX_FUZZY_COMPARISONS_PER_ITEM]
+                            else:
+                                filtered_hits.sort(key=lambda pair: pair[0])
+                            candidates = [kept_idx for kept_idx, _hits in filtered_hits]
+                        else:
+                            candidates = []
+                else:
+                    candidates = list(range(min(len(kept), fuzzy_limit)))
+
+                matcher: difflib.SequenceMatcher[str] | None = None
+                shingle_len = len(shingles)
+                for kept_idx in candidates:
+                    if total_fuzzy_checks >= _DEDUPE_MAX_TOTAL_FUZZY_COMPARISONS:
+                        break
+                    other_len = kept_lens[kept_idx]
+                    if other_len <= 0:
+                        continue
+                    min_len = length if length < other_len else other_len
+                    # Exact upper bound for difflib.SequenceMatcher.ratio().
+                    if (2.0 * min_len) < threshold * (length + other_len):
+                        continue
+                    if use_shingle_index and length >= 4 and other_len >= 4:
+                        other_shingles = kept_shingles[kept_idx]
+                        if shingle_len and other_shingles:
+                            overlap = len(shingles & other_shingles)
+                            union = shingle_len + len(other_shingles) - overlap
+                            if union > 0 and (overlap / union) < min_jaccard:
+                                continue
+                    other_content = kept_texts[kept_idx]
+                    try:
+                        if matcher is None:
+                            matcher = difflib.SequenceMatcher(None, other_content, content)
+                        else:
+                            matcher.set_seq1(other_content)
+                        if matcher.quick_ratio() < threshold:
+                            continue
+                        total_fuzzy_checks += 1
+                        ratio = matcher.ratio()
+                    except Exception:
+                        ratio = 0.0
+                    if ratio >= threshold:
+                        matched_idx = kept_idx
+                        break
+
+            if matched_idx is None:
+                new_idx = len(kept)
+                kept.append(item)
+                kept_texts.append(content)
+                kept_lens.append(length)
+                kept_shingles.append(shingles)
+                _index_kept(new_idx, content, length, shingles)
+            elif (item.score or 0.0) > (kept[matched_idx].score or 0.0):
                 # 原地替换，别把这条更好的挪到队尾（R4）：去重之后再按顺序截
                 # top_k 时，被挪到末尾的高分项会被直接截掉。
-                kept[kept.index(duplicate_of)] = item
-            # else: drop this item (duplicate with lower/equal score)
+                old_content = kept_texts[matched_idx]
+                if exact_index.get(old_content) == matched_idx:
+                    exact_index.pop(old_content, None)
+                kept[matched_idx] = item
+                kept_texts[matched_idx] = content
+                kept_lens[matched_idx] = length
+                kept_shingles[matched_idx] = shingles
+                _index_kept(matched_idx, content, length, shingles)
         return kept
 
     def _strong_lexical_match(self, query: str, memory: MemoryRecord) -> bool:
@@ -1647,6 +2376,13 @@ class RetrievalEngine:
         if contextual_recall and hits >= 1:
             return True
         return hits >= max(2, int(profile.get("min_hits", 1) or 1))
+
+    def _notify_auth(self, role: str, provider_id: str, provider: Any, *, error: BaseException | None = None, reload_check_only: bool = False) -> None:
+        if callable(self.auth_status_observer):
+            try:
+                self.auth_status_observer(role, provider_id=provider_id, provider=provider, error=error, reload_check_only=reload_check_only)
+            except Exception:
+                pass
 
     async def _call_rerank_provider(self, query: str, documents: list[str]) -> Any:
         method = self.rerank_provider.rerank
@@ -1861,32 +2597,39 @@ class RetrievalEngine:
         return result_item, score
 
     def _rerank_document_text(self, item: SearchResult) -> str:
+        from .topic_segmentation import (
+            extract_association_search_parts,
+            memory_embedding_text_v2,
+        )
+
         memory = item.memory
         content = clean_text(memory.content, 1000)
         evidence = clean_text(memory.evidence, 600)
         tags = [clean_text(tag, 80) for tag in (memory.tags or []) if clean_text(tag, 80)]
-        if not content and not evidence and not tags:
+        metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
+        if not content and not evidence and not tags and not metadata.get("canonical_summary"):
             return ""
-        parts = [
-            f"类型: {memory.memory_type}",
-            f"范围: {memory.scope}/{memory.visibility}",
-        ]
+        if memory.memory_type == "conversation_summary":
+            denoised = memory_embedding_text_v2(memory, max_chars=1200)
+            if denoised:
+                return denoised
+        parts: list[str] = []
         if tags:
             parts.append(f"标签: {' '.join(tags)}")
         if content:
             parts.append(f"内容: {content}")
-        # Summaries carry their factual core in metadata; the reranker sees at
-        # least as much as the embedding channel does.
-        metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
         canonical = clean_text(metadata.get("canonical_summary"), 400)
-        if canonical:
+        if canonical and canonical != content:
             parts.append(f"要点: {canonical}")
         key_facts = metadata.get("key_facts")
         if isinstance(key_facts, list):
             facts_text = " ".join(clean_text(fact, 160) for fact in key_facts if clean_text(fact, 160))
             if facts_text:
                 parts.append(f"事实: {facts_text[:400]}")
-        if evidence:
+        assoc_parts = extract_association_search_parts(metadata.get("associations"), max_items=6)
+        if assoc_parts:
+            parts.append(f"联想: {' '.join(assoc_parts)[:300]}")
+        if evidence and evidence != content:
             parts.append(f"证据: {evidence}")
         return clean_text("\n".join(parts), 1200)
 
@@ -2228,9 +2971,32 @@ class RetrievalEngine:
         *,
         time_intent: TimeIntent | None = None,
         target_filter: Any = None,
+        recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
         query = clean_text(query, 1000)
         terms = self._terms(query)
+        window_plan: MultiTurnWindowPlan | None = None
+        window_search_terms: list[str] = []
+        if self.multi_turn_window_enabled and recent_turns:
+            cached_turn_vecs: dict[str, list[float]] = {}
+            for raw_turn in recent_turns:
+                t_clean = clean_text(raw_turn, 400)
+                if not t_clean:
+                    continue
+                cached_vec = self._cached_query_vector(t_clean)
+                if cached_vec:
+                    cached_turn_vecs[t_clean] = cached_vec
+            window_plan = build_multi_turn_window(
+                query,
+                recent_turns,
+                tokenize=self._terms,
+                turn_dense_vectors=cached_turn_vecs or None,
+            )
+            if window_plan.has_earlier_turns:
+                window_search_terms = extract_window_search_terms(
+                    window_plan,
+                    exclude_terms=terms,
+                )
         include_pending = not self.policy.hide_pending_review
         time_window_spec: tuple[str, str, int] | None = None
         if time_intent is not None and time_intent.active:
@@ -2267,8 +3033,15 @@ class RetrievalEngine:
 
         load_started = time.perf_counter()
         graph_terms: list[str] = []
+        graph_entity_labels: list[str] = []
         expanded_terms: list[str] = list(terms)
         graph_ms = 0.0
+        ppr_result: PPRDiffusionResult | None = None
+        ppr_seed_labels: list[str] = []
+        relational_assessment: RelationalIntentAssessment | None = None
+        self._last_ppr_result = None
+        self._last_ppr_seed_labels = []
+        self.last_ppr_trace = {}
         bundle_error_type = ""
         fts_ms = 0.0
         vector_ms = 0.0
@@ -2284,14 +3057,25 @@ class RetrievalEngine:
             bool,
             dict[str, Any] | None,
         ]:
-            nonlocal graph_terms, expanded_terms, graph_ms, bundle_error_type, fts_ms
-            if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0:
+            nonlocal graph_terms, graph_entity_labels, expanded_terms, graph_ms, ppr_result, ppr_seed_labels, relational_assessment, bundle_error_type, fts_ms
+            graph_seed_terms = self._merge_terms(terms, window_search_terms) if window_search_terms else terms
+            group_person_expansion = bool(
+                not self.knowledge_graph_enabled
+                and self.group_person_expansion_enabled
+                and ctx.scope == "group"
+                and clean_text(getattr(ctx, "group_id", ""), 120)
+                and self.knowledge_graph_expansion_limit > 0
+            )
+            if (
+                (self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0)
+                or group_person_expansion
+            ):
                 from .scope_envelope import ScopeEnvelope
 
                 graph_started = time.perf_counter()
                 graph_env = ScopeEnvelope.from_context(ctx)
                 graph_labels = await self.store.related_knowledge_terms(
-                    terms,
+                    graph_seed_terms,
                     scope=ctx.scope,
                     session_id=ctx.session_id,
                     group_id=ctx.group_id,
@@ -2302,35 +3086,165 @@ class RetrievalEngine:
                     allow_group_public_in_private=self.policy.allow_group_public_in_private,
                     envelope=graph_env,
                     limit=self.knowledge_graph_expansion_limit,
+                    node_types=(
+                        ("person",)
+                        if not self.knowledge_graph_enabled and group_person_expansion
+                        else None
+                    ),
                 )
                 graph_terms = self._knowledge_graph_anchor_terms(
                     graph_labels,
-                    seed_terms=terms,
+                    seed_terms=graph_seed_terms,
                     limit=self.knowledge_graph_expansion_limit,
                 )
+                if graph_labels:
+                    graph_entity_labels.extend(
+                        clean_text(lbl, 80) for lbl in graph_labels if clean_text(lbl, 80)
+                    )
+                if self.knowledge_graph_enabled and self.graph_ppr_enabled and callable(
+                    getattr(self.store, "fetch_scoped_knowledge_subgraph", None)
+                ):
+                    try:
+                        subgraph = await self.store.fetch_scoped_knowledge_subgraph(
+                            scope=ctx.scope,
+                            session_id=ctx.session_id,
+                            group_id=ctx.group_id,
+                            owner_bot_id=graph_env.owner_bot_id,
+                            persona_id=graph_env.persona_id,
+                            user_id=graph_env.user_id,
+                            strict_session_only=graph_env.strict_session_only,
+                            allow_group_public_in_private=self.policy.allow_group_public_in_private,
+                            envelope=graph_env,
+                        )
+                        raw_nodes = subgraph.get("nodes") if isinstance(subgraph, dict) else None
+                        raw_edges = subgraph.get("edges") if isinstance(subgraph, dict) else None
+                        if raw_nodes and raw_edges:
+                            g_nodes = [
+                                GraphNode(
+                                    id=str(n["id"]),
+                                    label=str(n.get("label") or ""),
+                                    node_type=str(n.get("node_type") or ""),
+                                    node_key=str(n.get("node_key") or ""),
+                                    confidence=float(n.get("confidence") or 0.5),
+                                )
+                                for n in raw_nodes
+                            ]
+                            g_edges = [
+                                GraphEdge(
+                                    source_node_id=str(e["source_node_id"]),
+                                    target_node_id=str(e["target_node_id"]),
+                                    relation_type=str(e.get("relation_type") or ""),
+                                    source_memory_id=str(e.get("source_memory_id") or ""),
+                                    confidence=float(e.get("confidence") or 0.5),
+                                    evidence=str(e.get("evidence") or ""),
+                                )
+                                for e in raw_edges
+                            ]
+                            if g_nodes:
+                                graph_entity_labels.extend(
+                                    clean_text(n.label, 80) for n in g_nodes if clean_text(n.label, 80)
+                                )
+                            ppr_raw_query = (
+                                " ".join([query, *(t.text for t in window_plan.turns if not t.is_current)])
+                                if window_plan is not None and window_plan.has_earlier_turns
+                                else query
+                            )
+                            seed_weights = match_seed_nodes(g_nodes, graph_seed_terms, raw_query=ppr_raw_query)
+                            entity_pool = ensure_entity_vector_pool(
+                                self.store,
+                                scope_key=(
+                                    ctx.scope,
+                                    ctx.session_id,
+                                    ctx.group_id,
+                                    graph_env.owner_bot_id,
+                                    graph_env.persona_id,
+                                    graph_env.user_id,
+                                    bool(graph_env.strict_session_only),
+                                    bool(self.policy.allow_group_public_in_private),
+                                ),
+                                nodes=g_nodes,
+                                edges=g_edges,
+                            )
+                            if entity_pool is not None:
+                                pool_seeds = entity_pool.match_entity_seeds(
+                                    ppr_raw_query,
+                                    query_terms=graph_seed_terms,
+                                )
+                                for sid, weight in pool_seeds.items():
+                                    if weight > seed_weights.get(sid, 0.0):
+                                        seed_weights[sid] = weight
+                            if seed_weights:
+                                ppr_engine = SparseGraphPPR(
+                                    g_nodes,
+                                    g_edges,
+                                    person_memory_links=subgraph.get("person_links") or (),
+                                    cross_window_threads=subgraph.get("cross_window_threads") or (),
+                                    damping=self.graph_ppr_damping,
+                                    max_iters=self.graph_ppr_max_iters,
+                                    max_hops=self.graph_ppr_max_hops,
+                                )
+                                ppr_result = ppr_engine.diffuse(
+                                    seed_weights,
+                                    top_memories=24,
+                                    top_labels=max(4, self.knowledge_graph_expansion_limit),
+                                )
+                                ppr_seed_labels = [
+                                    ppr_engine.nodes_by_id[sid].label
+                                    for sid in ppr_result.seed_node_ids
+                                    if sid in ppr_engine.nodes_by_id and ppr_engine.nodes_by_id[sid].label
+                                ]
+                            if entity_pool is not None:
+                                relational_assessment = entity_pool.assess_relational_intent(
+                                    query,
+                                    query_terms=terms,
+                                    matched_seed_ids=list(seed_weights.keys()),
+                                    ppr_result=ppr_result,
+                                    target_person_active=bool(target_filter is not None),
+                                    memory_query_focus=clean_text(
+                                        getattr(ctx, "laya_memory_query_focus", ""), 40
+                                    ),
+                                )
+                    except Exception:
+                        ppr_result = None
+                        ppr_seed_labels = []
                 graph_ms = (time.perf_counter() - graph_started) * 1000.0
+            self._last_ppr_result = ppr_result
+            self._last_ppr_seed_labels = list(ppr_seed_labels)
             expanded_terms = self._merge_terms(terms, graph_terms)
             keyword_terms = self._keyword_candidate_terms(query, expanded_terms)
+            fetch_terms = (
+                self._merge_terms(keyword_terms, window_search_terms)
+                if window_search_terms
+                else keyword_terms
+            )
 
             fts_started = time.perf_counter()
             bundle: dict[str, Any] | None = None
             try:
                 acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                disabled_scopes = acl_state.get("disabled_scopes") if isinstance(acl_state, dict) else set()
                 has_acl_allow = bool(
                     (acl_state.get("allow") if isinstance(acl_state, dict) else None)
                     or any(
                         isinstance(pol, dict)
-                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        and (pol.get("read_mode") == "blacklist" or pol.get("share_mode") == "blacklist")
                         for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
                     )
                 )
+                group_speaker_cross_recall = bool(
+                    ctx.scope == "group"
+                    and clean_text(ctx.user_id, 120)
+                    and not ctx.strict_session_only
+                    and "group" not in (disabled_scopes or set())
+                )
                 allow_cross_window = bool(
                     has_acl_allow
+                    or group_speaker_cross_recall
                     or self.policy.allow_group_public_in_private
                     or self.policy.admin_read_all
                 )
                 bundle_kwargs: dict[str, Any] = {
-                    "materialize_limit": self.DEFAULT_MATERIALIZE_LIMIT,
+                    "materialize_limit": self.materialize_candidate_limit,
                     "current_window": {
                         "scope": ctx.scope,
                         "session_id": ctx.session_id,
@@ -2344,10 +3258,10 @@ class RetrievalEngine:
                         "allow_cross_window": allow_cross_window,
                         "limit": self.current_window_candidate_limit,
                     },
-                    "fts_terms": keyword_terms,
-                    "fts_limit": 1200,
-                    "keyword_terms": keyword_terms,
-                    "keyword_limit": 1200,
+                    "fts_terms": fetch_terms,
+                    "fts_limit": self.fts_candidate_limit,
+                    "keyword_terms": fetch_terms,
+                    "keyword_limit": self.fts_candidate_limit,
                     "keyword_fallback_min_fts": self.keyword_fallback_min_fts_candidates,
                     "time_window": time_window_spec,
                     "include_pending": include_pending,
@@ -2394,23 +3308,31 @@ class RetrievalEngine:
                 )
             async def _load_fts_fallback() -> list[MemoryRecord]:
                 acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                disabled_scopes = acl_state.get("disabled_scopes") if isinstance(acl_state, dict) else set()
                 has_acl_allow = bool(
                     (acl_state.get("allow") if isinstance(acl_state, dict) else None)
                     or any(
                         isinstance(pol, dict)
-                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        and (pol.get("read_mode") == "blacklist" or pol.get("share_mode") == "blacklist")
                         for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
                     )
                 )
+                group_speaker_cross_recall = bool(
+                    ctx.scope == "group"
+                    and clean_text(ctx.user_id, 120)
+                    and not ctx.strict_session_only
+                    and "group" not in (disabled_scopes or set())
+                )
                 allow_cross = bool(
                     has_acl_allow
+                    or group_speaker_cross_recall
                     or self.policy.allow_group_public_in_private
                     or self.policy.admin_read_all
                 )
                 try:
                     return await self.store.list_fts_candidate_memories(
-                        keyword_terms,
-                        limit=1200,
+                        fetch_terms,
+                        limit=self.fts_candidate_limit,
                         include_pending=include_pending,
                         owner_bot_id="" if self.policy.admin_read_all else ctx.bot_id,
                         scope="" if self.policy.admin_read_all else ctx.scope,
@@ -2423,8 +3345,8 @@ class RetrievalEngine:
                     )
                 except TypeError:
                     return await self.store.list_fts_candidate_memories(
-                        keyword_terms,
-                        limit=1200,
+                        fetch_terms,
+                        limit=self.fts_candidate_limit,
                         include_pending=include_pending,
                     )
 
@@ -2436,7 +3358,7 @@ class RetrievalEngine:
                 fb_target,
             ) = await asyncio.gather(
                 self.store.list_candidate_memories(
-                    limit=self.DEFAULT_MATERIALIZE_LIMIT,
+                    limit=self.materialize_candidate_limit,
                     include_pending=include_pending,
                 ),
                 self.store.list_current_window_candidate_memories(
@@ -2456,8 +3378,8 @@ class RetrievalEngine:
             fb_use_keyword = len(fb_fts) < self.keyword_fallback_min_fts_candidates
             fb_keyword = (
                 await self.store.list_keyword_candidate_memories(
-                    keyword_terms,
-                    limit=1200,
+                    fetch_terms,
+                    limit=self.fts_candidate_limit,
                     include_pending=include_pending,
                 )
                 if fb_use_keyword
@@ -2476,6 +3398,8 @@ class RetrievalEngine:
                 None,
             )
 
+        evt_probe_context: dict[str, Any] = {}
+
         async def load_vector_candidates():
             nonlocal vector_ms
             vec_started = time.perf_counter()
@@ -2487,6 +3411,8 @@ class RetrievalEngine:
                     time_intent=time_intent,
                     acl_state=acl_state,
                     acl_revision=acl_revision_before,
+                    evt_context_out=evt_probe_context,
+                    apply_csls=self.csls_hubness_enabled,
                 )
             finally:
                 vector_ms = (time.perf_counter() - vec_started) * 1000.0
@@ -2611,6 +3537,12 @@ class RetrievalEngine:
             emotion_mood,
             target_person_candidates,
             target_filter,
+            ppr_result.memory_scores if ppr_result is not None else None,
+            evt_probe_context,
+            window_plan,
+            tuple(dict.fromkeys(graph_entity_labels)),
+            relational_assessment,
+            recent_turns,
         )
         self._rank_path_info.update(ranking_info)
         self._rank_path_info["ranking_cpu_ms"] = int((time.perf_counter() - ranking_started) * 1000)
@@ -2676,6 +3608,12 @@ class RetrievalEngine:
         emotion_mood: dict[str, object] | None = None,
         target_person_candidates: list[MemoryRecord] | None = None,
         target_filter: Any = None,
+        ppr_memory_scores: Mapping[str, float] | None = None,
+        evt_probe_context: Mapping[str, Any] | None = None,
+        window_plan: MultiTurnWindowPlan | None = None,
+        window_entity_labels: Sequence[str] = (),
+        relational_assessment: RelationalIntentAssessment | None = None,
+        recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]], dict[str, int]]:
         """Score a private candidate snapshot without touching the event loop."""
         person_strengths = person_strengths or {}
@@ -2701,6 +3639,7 @@ class RetrievalEngine:
             w_end = self._parse_time(time_intent.end_at)
             if w_start is not None and w_end is not None and w_end <= now_utc:
                 historical_window = (w_start, w_end)
+        ctx_env = ScopeEnvelope.from_context(ctx)
         for memory in candidates:
             memory_id = clean_text(memory.id, 120)
             memory_type = clean_text(getattr(memory, "memory_type", ""), 80).lower()
@@ -2709,6 +3648,7 @@ class RetrievalEngine:
                 ctx,
                 acl_state,
                 allow_historical_superseded=historical_window is not None,
+                ctx_env=ctx_env,
             )
             if visibility_reason:
                 if (
@@ -2739,7 +3679,40 @@ class RetrievalEngine:
                     )
                     continue
                 if memory_type in PROFILE_MEMORY_TYPES and block_profile_retrieval:
-                    reason = "profile_intent_not_requested"
+                    # A group turn still needs the current speaker's own stable
+                    # profile as a continuity anchor even when the query has no
+                    # explicit "tell me about me" intent.  Keep the gate for
+                    # every other profile; only the current speaker is exempt.
+                    profile_subject = getattr(memory, "subject", None)
+                    profile_subject_kind = clean_text(
+                        getattr(profile_subject, "kind", ""), 40
+                    ).lower()
+                    profile_subject_id = clean_text(
+                        getattr(profile_subject, "id", ""), 120
+                    )
+                    current_group_user = clean_text(getattr(ctx, "user_id", ""), 120)
+                    group_speaker_profile = bool(
+                        clean_text(getattr(ctx, "scope", ""), 40).lower() == "group"
+                        and current_group_user
+                        and profile_subject_kind == "user"
+                        and profile_subject_id == current_group_user
+                    )
+                    if not group_speaker_profile:
+                        reason = "profile_intent_not_requested"
+                        prefiltered[reason] = prefiltered.get(reason, 0) + 1
+                        self._record_blocked_index_entry(
+                            blocked_index,
+                            reason,
+                            memory_id,
+                            reason=reason,
+                            stage=self._prefilter_rule_stage(reason),
+                        )
+                        continue
+                if (
+                    memory_type == "proactive_message"
+                    and self.proactive_message_score_penalty <= 0.0
+                ):
+                    reason = "proactive_message_excluded"
                     prefiltered[reason] = prefiltered.get(reason, 0) + 1
                     self._record_blocked_index_entry(
                         blocked_index,
@@ -2797,11 +3770,27 @@ class RetrievalEngine:
             visible_ids=visible_ids,
         )
         profile = self._query_profile(query, expanded_terms)
+        max_vec_score = max((float(v or 0.0) for v in vector_scores.values()), default=0.0) if vector_scores else 0.0
+        graph_evidence = min(1.0, len(graph_terms or ()) * 0.25 + (0.45 if target_candidates else 0.0))
+        time_evidence = 0.65 if (time_window_candidates and time_intent is not None and time_intent.active) else 0.0
+        bm25_evidence = min(1.0, len(fts_candidates) * 0.15) if fts_candidates else 0.0
+        channel_evidence = {
+            "graph": graph_evidence,
+            "time": time_evidence,
+            "vector": max(0.0, min(1.0, max_vec_score)),
+            "bm25": bm25_evidence,
+        }
         intent_profile = detect_query_intent(
             query,
             time_intent_active=bool(time_intent is not None and time_intent.active),
             temporal_aggregate=bool(profile.get("temporal_aggregate")),
             contextual_recall=bool(profile.get("contextual_recall")),
+            target_person_active=bool(target_candidates or target_filter is not None),
+            memory_query_focus=clean_text(
+                getattr(ctx, "laya_memory_query_focus", "") or profile.get("memory_query_focus", ""),
+                40,
+            ),
+            channel_evidence=channel_evidence,
         )
         profile = dict(profile)
         profile["intent_profile"] = intent_profile
@@ -2858,7 +3847,12 @@ class RetrievalEngine:
         ]
         if not term_pool:
             term_pool = [memory for memory, _reason, _lc in searchable]
-        term_stats, average_doc_len = self._term_document_stats(term_pool, expanded_terms)
+        precomputed_haystacks: dict[int, str] = {
+            id(memory): self._haystack(memory) for memory, _reason, _lc in searchable
+        }
+        term_stats, average_doc_len = self._term_document_stats(
+            term_pool, expanded_terms, _precomputed_haystacks=precomputed_haystacks
+        )
         route_families_by_id = {
             memory_id: self._route_families(sources)
             for memory_id, sources in candidate_sources.items()
@@ -2908,6 +3902,19 @@ class RetrievalEngine:
                     ],
                 }
             )
+        window_associations = (
+            score_candidates_across_turns(
+                window_plan,
+                [memory for memory, _reason, _lc in searchable],
+                haystack_fn=self._haystack,
+                entity_labels=window_entity_labels,
+            )
+            if window_plan is not None and window_plan.has_earlier_turns and searchable
+            else {}
+        )
+        multi_turn_promoted = 0
+        multi_turn_lexical_anchor = False
+        group_fallback_promoted = 0
         for memory, visibility_reason, lifecycle in searchable:
             memory_id = clean_text(memory.id, 120)
             subject = getattr(memory, "subject", None)
@@ -2931,7 +3938,62 @@ class RetrievalEngine:
                 lifecycle=lifecycle,
                 graph_terms=graph_term_set,
                 out_breakdown=breakdown,
+                _precomputed_haystack=precomputed_haystacks.get(id(memory)),
             )
+            win_assoc = window_associations.get(memory_id)
+            if (
+                score <= 0
+                and win_assoc is not None
+                and win_assoc.score >= MULTI_TURN_ASSOC_THRESHOLD
+                and (reason == "no_query_terms" or reason.startswith("keyword_hit_too_weak"))
+            ):
+                importance = float(getattr(memory, "importance", 0.5) or 0.5)
+                raw_assoc = max(0.05, min(1.0, 0.24 + 0.56 * win_assoc.score + 0.10 * importance))
+                score = round(apply_lifecycle_score(raw_assoc, lifecycle), 6)
+                reason = (
+                    f"multi_turn_window_assoc;turn=-{win_assoc.best_turn_index};"
+                    f"assoc={win_assoc.score:.3f}"
+                )
+                breakdown["multi_turn_window"] = win_assoc.as_dict()
+                breakdown["final_score"] = score
+                multi_turn_promoted += 1
+                if win_assoc.entity_hits or win_assoc.matched_terms:
+                    multi_turn_lexical_anchor = True
+            elif score > 0 and win_assoc is not None:
+                if win_assoc.best_turn_index > 0:
+                    score = round(score + 0.16 * win_assoc.score, 6)
+                breakdown["multi_turn_window"] = win_assoc.as_dict()
+                breakdown["final_score"] = score
+            group_fallback = ""
+            if (
+                score <= 0
+                and not (recent_turns and not self.multi_turn_window_enabled)
+                and not (self.knowledge_graph_enabled and self.graph_ppr_enabled)
+                and (
+                    reason == "no_query_terms"
+                    or (
+                        reason.startswith("keyword_hit_too_weak")
+                        and len(re.sub(r"\s+", "", clean_text(query, 1000))) <= 6
+                    )
+                )
+            ):
+                group_fallback = self._group_recall_fallback_reason(memory, ctx)
+            if group_fallback:
+                importance = float(getattr(memory, "importance", 0.5) or 0.5)
+                if group_fallback == "group_summary_fallback":
+                    base = 0.34 + 0.12 * importance
+                elif group_fallback == "group_current_speaker_profile_fallback":
+                    base = 0.36 + 0.12 * importance
+                else:
+                    base = 0.33 + 0.12 * importance
+                score = round(apply_lifecycle_score(max(0.05, min(1.0, base)), lifecycle), 6)
+                reason = f"{group_fallback};importance={importance:.2f}"
+                breakdown["group_fallback"] = {
+                    "reason": group_fallback,
+                    "base_score": round(base, 6),
+                }
+                breakdown["final_score"] = score
+                group_fallback_promoted += 1
             if score <= 0:
                 rule_code = self._blocked_rule_code(reason)
                 item_stage = (
@@ -2974,14 +4036,17 @@ class RetrievalEngine:
                     score_breakdown=breakdown or None,
                 )
             )
-        if target_filter is not None and not results and searchable:
+        if target_filter is not None and searchable:
             is_open_ended = (
                 target_filter.is_open_ended_query(query)
                 if hasattr(target_filter, "is_open_ended_query")
                 else not expanded_terms
             )
             if is_open_ended:
+                existing_ids = {clean_text(item.memory.id, 120) for item in results}
                 for memory, visibility_reason, _lifecycle in searchable:
+                    if clean_text(memory.id, 120) in existing_ids:
+                        continue
                     importance = float(getattr(memory, "importance", 0.5) or 0.5)
                     occurred_dt = self._parse_time(memory.occurred_at) or self._parse_time(memory.created_at)
                     recency_bonus = 0.0
@@ -2997,15 +4062,335 @@ class RetrievalEngine:
                             reason=f"{visibility_reason};{source_reason};target_person_subpool_fallback",
                         )
                     )
+        if self.mad_rrf_fusion_enabled and results:
+            bm25_chan: dict[str, float] = {}
+            vec_chan: dict[str, float] = {}
+            graph_chan: dict[str, float] = {}
+            ppr_map = ppr_memory_scores or {}
+            rel_mem_map = (
+                relational_assessment.relation_memory_scores
+                if relational_assessment is not None
+                else {}
+            )
+            graph_channel_weight = (
+                relational_assessment.graph_channel_weight
+                if relational_assessment is not None
+                else GRAPH_WEIGHT_DEFAULT
+            )
+            is_relational_query = bool(
+                relational_assessment is not None and relational_assessment.is_relational
+            )
+            for item in results:
+                mid = clean_text(item.memory.id, 120)
+                if not mid:
+                    continue
+                bd = item.score_breakdown or {}
+                b_val = float(bd.get("bm25", 0.0) or 0.0)
+                if b_val > 0.0:
+                    bm25_chan[mid] = b_val
+                v_val = float(vector_scores.get(mid, 0.0) or 0.0)
+                if v_val > 0.0:
+                    vec_chan[mid] = v_val
+                g_val = (
+                    float(ppr_map.get(mid, 0.0) or 0.0)
+                    + float(bd.get("graph", 0.0) or 0.0)
+                    + float(rel_mem_map.get(mid, 0.0) or 0.0)
+                )
+                if g_val > 0.0:
+                    graph_chan[mid] = g_val
+            fused_scores, fusion_diag = fuse_channel_scores(
+                {"bm25": bm25_chan, "vector": vec_chan, "graph": graph_chan},
+                weights={
+                    "bm25": 1.0,
+                    "vector": max(0.4, float(self.embedding_weight or 0.55)),
+                    "graph": graph_channel_weight,
+                },
+                k=self.mad_rrf_k,
+                blend_robust_sigmoid=self.mad_rrf_blend,
+            )
+            for item in results:
+                mid = clean_text(item.memory.id, 120)
+                if mid not in fused_scores:
+                    continue
+                diag = fusion_diag.get(mid) or {}
+                if item.score_breakdown is not None:
+                    item.score_breakdown["mad_rrf_fusion"] = diag
+                active_channels = diag.get("channels") or {}
+                has_graph_hit = "graph" in active_channels
+                if len(active_channels) >= 2:
+                    boost_scale = 0.14 if (is_relational_query and has_graph_hit) else 0.10
+                    item.score = round(item.score + boost_scale * fused_scores[mid], 6)
+                elif float(ppr_map.get(mid, 0.0) or 0.0) > 0.0 or float(rel_mem_map.get(mid, 0.0) or 0.0) > 0.0:
+                    boost_scale = 0.12 if is_relational_query else 0.08
+                    item.score = round(item.score + boost_scale * fused_scores[mid], 6)
+                if item.score_breakdown is not None:
+                    item.score_breakdown["final_score"] = round(float(item.score), 6)
         results.sort(key=lambda item: item.score, reverse=True)
+        evt_gate_info: dict[str, Any] | None = None
+        self.last_evt_gate = None
+        evt_ctx = evt_probe_context if isinstance(evt_probe_context, Mapping) else {}
+        evt_query_embedding = evt_ctx.get("query_embedding")
+        evt_probe_pool = evt_ctx.get("probe_pool")
+        evt_corpus_size_raw = evt_ctx.get("corpus_size")
+        evt_corpus_size = (
+            int(evt_corpus_size_raw)
+            if isinstance(evt_corpus_size_raw, (int, float)) and not isinstance(evt_corpus_size_raw, bool)
+            else max(len(vector_scores), len(searchable))
+        )
+        if (
+            results
+            and self.embedding_enabled
+            and vector_scores
+            and (evt_probe_pool is not None or len(vector_scores) >= 4)
+            and not (time_intent is not None and time_intent.active)
+            and target_filter is None
+            and not target_candidates
+        ):
+            has_lexical_anchor = (
+                multi_turn_lexical_anchor
+                or bool(fts_candidates)
+                or any(
+                    isinstance(item.score_breakdown, dict)
+                    and float(item.score_breakdown.get("bm25", 0.0) or 0.0) > 0.0
+                    for item in results[:3]
+                )
+            )
+            probe_vectors: Any = None
+            excluded_from_pool = 0
+            if evt_probe_pool is not None and evt_query_embedding is not None:
+                # Exclude current Top candidates from the background probe sample so a
+                # familiar multi-memory topic never contaminates its own null baseline,
+                # while bounding exclusion at <=25% of the pool so small-talk noise keeps
+                # an unbiased tail estimate.
+                pool_len = len(evt_probe_pool)
+                exclude_limit = min(10, max(5, len(results)), max(0, pool_len // 4))
+                top_exclude: list[str] = []
+                seen_exclude: set[str] = set()
+                for item in results:
+                    mid = item.memory.id
+                    if mid and mid not in seen_exclude:
+                        seen_exclude.add(mid)
+                        top_exclude.append(mid)
+                        if len(top_exclude) >= exclude_limit:
+                            break
+                if len(top_exclude) < exclude_limit:
+                    for mid, _ in sorted(vector_scores.items(), key=lambda kv: kv[1], reverse=True):
+                        if mid and mid not in seen_exclude:
+                            seen_exclude.add(mid)
+                            top_exclude.append(mid)
+                            if len(top_exclude) >= exclude_limit:
+                                break
+                probe_vectors = evt_probe_pool.select_excluding(seen_exclude)
+                excluded_from_pool = max(0, pool_len - len(probe_vectors))
+            evt_raw_scores = evt_ctx.get("raw_vector_scores")
+            evt_score_values = (
+                list(evt_raw_scores.values())
+                if isinstance(evt_raw_scores, Mapping) and evt_raw_scores
+                else list(vector_scores.values())
+            )
+            evt_decision = evaluate_evt_small_talk_gate(
+                evt_score_values,
+                effective_n=max(len(vector_scores), evt_corpus_size, len(searchable)),
+                query_embedding=evt_query_embedding,
+                probe_vectors=probe_vectors,
+                min_confidence=max(0.30, float(self.embedding_score_threshold or 0.34)),
+                strong_lexical_evidence=has_lexical_anchor,
+                corpus_size=evt_corpus_size,
+                min_corpus_size=EVT_MIN_CORPUS_SIZE,
+                require_probes=True,
+                excluded_top_count=excluded_from_pool,
+            )
+            evt_gate_info = evt_decision.as_dict()
+            self.last_evt_gate = evt_gate_info
+            if not evt_decision.allow:
+                blocked.append(
+                    {
+                        "id": "",
+                        "reason": f"evt_small_talk_gate:{evt_decision.reason}",
+                        "content": clean_text(query, 180),
+                        "stage": "evt_gate",
+                        "rule_code": evt_decision.reason,
+                    }
+                )
+                results = []
         self.last_blocked_index = blocked_index
-        return results, blocked, {
+        stats: dict[str, Any] = {
             "candidate_count": len(candidates),
             "searchable_count": len(searchable),
             "prefiltered_count": sum(prefiltered.values()),
             "time_filtered_count": time_filtered,
             "prefilter_ms": round(prefilter_ms, 2),
         }
+        if evt_gate_info is not None:
+            stats["evt_gate"] = evt_gate_info
+        if window_plan is not None and window_plan.has_earlier_turns:
+            stats["multi_turn_window"] = {
+                **window_plan.as_diagnostics(),
+                "enabled": True,
+                "matched_count": len(window_associations),
+                "promoted_count": multi_turn_promoted,
+            }
+        if group_fallback_promoted:
+            stats["group_fallback"] = {"promoted_count": group_fallback_promoted}
+        if relational_assessment is not None:
+            stats["relational_intent"] = relational_assessment.as_dict()
+        return results, blocked, stats
+
+    async def _apply_posterior_graph_fill(
+        self,
+        query: str,
+        ctx: SessionContext,
+        selected: list[SearchResult],
+        *,
+        top_k: int,
+        time_intent: TimeIntent | None = None,
+    ) -> list[SearchResult]:
+        """Run restraint-first Posterior Graph coverage-gap fill after primary Top-K."""
+        ppr_result = self._last_ppr_result
+        seed_labels = list(self._last_ppr_seed_labels)
+        trace: dict[str, Any] = {
+            "enabled": bool(self.knowledge_graph_enabled and self.graph_ppr_enabled),
+            "seed_node_count": len(ppr_result.seed_node_ids) if ppr_result else 0,
+            "expanded_labels": list(ppr_result.expanded_labels[:6]) if ppr_result else [],
+            "ppr_iterations": int(ppr_result.iterations) if ppr_result else 0,
+            "ppr_ms": float(ppr_result.elapsed_ms) if ppr_result else 0.0,
+            "primary_coverage_ratio": 1.0,
+            "filled_memory_ids": [],
+            "skipped_reason": "",
+        }
+        if (
+            not self.knowledge_graph_enabled
+            or not self.graph_ppr_enabled
+            or self.graph_ppr_max_slots <= 0
+            or ppr_result is None
+            or not ppr_result.memory_hits
+        ):
+            trace["skipped_reason"] = "disabled_or_no_ppr_hits"
+            self.last_ppr_trace = trace
+            if isinstance(self.last_path_info, dict):
+                self.last_path_info["graph_ppr"] = dict(trace)
+            return selected
+
+        primary_ids = [clean_text(item.memory.id, 120) for item in selected if clean_text(item.memory.id, 120)]
+        primary_set = set(primary_ids)
+        primary_texts = {
+            clean_text(item.memory.id, 120): (
+                f"{clean_text(getattr(item.memory, 'content', ''), 400)} "
+                f"{clean_text(getattr(item.memory, 'evidence', ''), 200)}"
+            ).strip()
+            for item in selected
+            if clean_text(item.memory.id, 120)
+        }
+        unseen_hit_ids = [
+            hit.memory_id for hit in ppr_result.memory_hits if hit.memory_id and hit.memory_id not in primary_set
+        ]
+        if not unseen_hit_ids:
+            trace["skipped_reason"] = "all_ppr_hits_in_primary"
+            self.last_ppr_trace = trace
+            if isinstance(self.last_path_info, dict):
+                self.last_path_info["graph_ppr"] = dict(trace)
+            return selected
+
+        fetched_map = await self.store.get_memories_by_ids(unseen_hit_ids[:24])
+        fetched_records = [fetched_map[mid] for mid in unseen_hit_ids if mid in fetched_map]
+        if time_intent is not None and time_intent.active:
+            fetched_records = [
+                rec for rec in fetched_records if self._memory_overlaps_time_window(rec, time_intent)
+            ]
+        if self.proactive_message_score_penalty <= 0.0:
+            fetched_records = [
+                rec
+                for rec in fetched_records
+                if clean_text(getattr(rec, "memory_type", ""), 80).lower() != "proactive_message"
+            ]
+        visible_candidates, _vis_blocked = await self.filter_visible_candidates(
+            fetched_records,
+            ctx,
+            reason="ppr_posterior_fill",
+        )
+        visible_by_id = {clean_text(item.memory.id, 120): item for item in visible_candidates}
+        if not visible_by_id:
+            trace["skipped_reason"] = "no_visible_ppr_candidates"
+            self.last_ppr_trace = trace
+            if isinstance(self.last_path_info, dict):
+                self.last_path_info["graph_ppr"] = dict(trace)
+            return selected
+
+        candidate_texts = {
+            mid: (
+                f"{clean_text(getattr(item.memory, 'content', ''), 400)} "
+                f"{clean_text(getattr(item.memory, 'evidence', ''), 200)}"
+            ).strip()
+            for mid, item in visible_by_id.items()
+        }
+        fill_res = posterior_coverage_fill(
+            ppr_result=ppr_result,
+            primary_memory_ids=primary_ids,
+            primary_memory_texts=primary_texts,
+            candidate_memory_texts=candidate_texts,
+            seed_labels=seed_labels,
+            max_graph_slots=self.graph_ppr_max_slots,
+            coverage_threshold=self.graph_ppr_coverage_threshold,
+        )
+        trace["primary_coverage_ratio"] = fill_res.primary_coverage_ratio
+        trace["covered_seed_labels"] = list(fill_res.covered_seed_labels)
+        trace["missing_seed_labels"] = list(fill_res.missing_seed_labels)
+        trace["skipped_reason"] = fill_res.skipped_reason
+
+        if not fill_res.selected_hits:
+            self.last_ppr_trace = trace
+            if isinstance(self.last_path_info, dict):
+                self.last_path_info["graph_ppr"] = dict(trace)
+            return selected
+
+        base_floor = min((float(item.score) for item in selected), default=0.55)
+        added_results: list[SearchResult] = []
+        for idx, hit in enumerate(fill_res.selected_hits):
+            vis_item = visible_by_id.get(hit.memory_id)
+            if vis_item is None:
+                continue
+            fill_score = round(max(0.15, min(0.95, base_floor * 0.92 + hit.score * 0.25 - idx * 0.01)), 6)
+            vis_item.score = fill_score
+            vis_item.reason = (
+                f"{vis_item.reason};ppr_posterior_fill;hops={hit.hop_distance};"
+                f"path={clean_text(hit.path_summary, 160)}"
+            )
+            vis_item.score_breakdown = {
+                "graph": round(hit.score, 6),
+                "final_score": fill_score,
+                "ppr_fill": True,
+                "ppr_hop_distance": hit.hop_distance,
+                "ppr_path_summary": hit.path_summary,
+                "ppr_reliability": hit.reliability,
+                "channels": ["graph_ppr"],
+            }
+            added_results.append(vis_item)
+
+        if not added_results:
+            self.last_ppr_trace = trace
+            if isinstance(self.last_path_info, dict):
+                self.last_path_info["graph_ppr"] = dict(trace)
+            return selected
+
+        safe_top_k = max(1, int(top_k or 1))
+        merged = list(selected)
+        if len(merged) < safe_top_k:
+            room = safe_top_k - len(merged)
+            merged.extend(added_results[:room])
+            chosen_added = added_results[:room]
+        elif safe_top_k >= 2:
+            # Replace only lowest-ranked primary tail slots (never evicting #1)
+            replace_n = min(len(added_results), self.graph_ppr_max_slots, safe_top_k - 1)
+            merged = merged[: safe_top_k - replace_n] + added_results[:replace_n]
+            chosen_added = added_results[:replace_n]
+        else:
+            chosen_added = []
+
+        trace["filled_memory_ids"] = [clean_text(item.memory.id, 120) for item in chosen_added]
+        self.last_ppr_trace = trace
+        if isinstance(self.last_path_info, dict):
+            self.last_path_info["graph_ppr"] = dict(trace)
+        return merged
 
     async def _embedding_candidate_memories(
         self,
@@ -3016,6 +4401,8 @@ class RetrievalEngine:
         time_intent: TimeIntent | None = None,
         acl_state: dict[str, object] | None = None,
         acl_revision: str | None = None,
+        evt_context_out: dict[str, Any] | None = None,
+        apply_csls: bool = False,
     ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
         info: dict[str, Any] = {
             "embedding_enabled": bool(self.embedding_enabled),
@@ -3044,10 +4431,12 @@ class RetrievalEngine:
         else:
             emb_breaker = getattr(self, "embedding_circuit_breaker", None)
             emb_provider_key = self.embedding_provider_id or "<auto>"
+            emb_obj_id = id(self.embedding_provider) if self.embedding_provider is not None else None
+            self._notify_auth("embedding", emb_provider_key, self.embedding_provider, reload_check_only=True)
             emb_is_probe = False
             emb_probe_settled = False
             if emb_breaker is not None:
-                allowed, emb_is_probe = emb_breaker.allow_request(emb_provider_key)
+                allowed, emb_is_probe = emb_breaker.allow_request(emb_provider_key, provider_obj_id=emb_obj_id)
                 if not allowed:
                     info["embedding_reason"] = "embedding_circuit_open"
                     info["embedding_fallback"] = "local_fts_keyword"
@@ -3055,18 +4444,22 @@ class RetrievalEngine:
             try:
                 query_vector, was_leader = await self._call_embedding_provider_with_role(query)
                 query_vector = self._normalize_vector(query_vector)
+                if query_vector:
+                    self._notify_auth("embedding", emb_provider_key, self.embedding_provider)
                 if emb_breaker is not None and query_vector and (was_leader or emb_is_probe):
-                    emb_breaker.record_success(emb_provider_key)
+                    emb_breaker.record_success(emb_provider_key, provider_obj_id=emb_obj_id)
                     emb_probe_settled = True
             except _SharedInflightEmbeddingError as shared_err:
                 error = shared_err.cause
+                self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
                 info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
                 info["embedding_fallback"] = "local_fts_keyword"
                 info["embedding_timeout_ms"] = self.embedding_timeout_ms
                 return [], {}, info
             except Exception as error:
+                self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
                 if emb_breaker is not None and is_transient_provider_failure(error):
-                    emb_breaker.record_failure(emb_provider_key, is_probe=emb_is_probe)
+                    emb_breaker.record_failure(emb_provider_key, is_probe=emb_is_probe, provider_obj_id=emb_obj_id)
                     emb_probe_settled = True
                 info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
                 info["embedding_fallback"] = "local_fts_keyword"
@@ -3136,18 +4529,39 @@ class RetrievalEngine:
                         acl_state.clear()
                         acl_state.update(current_acl_state)
                 selection_time = datetime.now(timezone.utc)
+                ctx_env = ScopeEnvelope.from_context(ctx)
+                ctx_bot_clean = clean_text(getattr(ctx, "bot_id", ""), 160)
+                ctx_persona_clean = clean_text(getattr(ctx, "persona_id", ""), 96)
+                admin_read_flag = bool(getattr(self.policy, "admin_read_all", False))
 
-                def eligible(memory: MemoryRecord) -> bool:
-                    visible, blocked = self._search_visibility_reason(memory, ctx, current_acl_state)
+                def eligible(
+                    memory: MemoryRecord,
+                    *,
+                    record_env: ScopeEnvelope | None = None,
+                    specific_bot_ids: frozenset[str] | None = None,
+                ) -> bool:
+                    visible, blocked = self._search_visibility_reason(
+                        memory,
+                        ctx,
+                        current_acl_state,
+                        ctx_env=ctx_env,
+                        record_env=record_env,
+                        specific_bot_ids=specific_bot_ids,
+                    )
                     return bool(
-                        visible and not blocked
-                        and evaluate_memory_lifecycle(
+                        visible
+                        and not blocked
+                        and is_memory_lifecycle_eligible(
                             memory,
                             ctx,
                             now=selection_time,
-                            admin_read_all=bool(getattr(self.policy, "admin_read_all", False)),
-                        ).eligible
+                            admin_read_all=admin_read_flag,
+                            context_bot_id=ctx_bot_clean,
+                            context_persona_id=ctx_persona_clean,
+                        )
                     )
+
+                eligible._accepts_precomputed_envelope = True  # type: ignore[attr-defined]
 
                 try:
                     search_kwargs: dict[str, Any] = {
@@ -3167,6 +4581,8 @@ class RetrievalEngine:
                     if ref_filter is not None:
                         search_kwargs["ref_filter"] = ref_filter
                         search_kwargs["post_filter"] = post_filter
+                    if apply_csls and self.csls_hubness_enabled:
+                        search_kwargs["csls_hubness_enabled"] = True
                     memories, scores, diagnostics = await self.store.search_memory_embeddings(
                         **search_kwargs
                     )
@@ -3197,6 +4613,33 @@ class RetrievalEngine:
                             )
                     raise
                 info.update(diagnostics)
+                info["embedding_query_vector_ready"] = True
+                if evt_context_out is not None:
+                    scope_key = (
+                        self.embedding_provider_id,
+                        len(query_vector),
+                        bool(include_pending),
+                        self.embedding_max_text_chars,
+                        authorization_key,
+                    )
+                    vec_rev = str(diagnostics.get("embedding_revision") or revision or "")
+                    evt_corpus_size = int(
+                        diagnostics.get("evt_probe_corpus_size")
+                        or diagnostics.get("embedding_candidates")
+                        or 0
+                    )
+                    evt_context_out["query_embedding"] = query_vector
+                    evt_context_out["scope_key"] = scope_key
+                    evt_context_out["vector_revision"] = vec_rev
+                    evt_context_out["corpus_size"] = evt_corpus_size
+                    evt_context_out["probe_pool"] = get_cached_evt_probe_pool(
+                        self.store,
+                        scope_key=scope_key,
+                        vector_revision=vec_rev,
+                    )
+                    csls_raw_vec_scores = diagnostics.get("csls_raw_vector_scores")
+                    if isinstance(csls_raw_vec_scores, Mapping) and csls_raw_vec_scores:
+                        evt_context_out["raw_vector_scores"] = dict(csls_raw_vec_scores)
                 return memories, scores, info
             except VectorSnapshotChanged:
                 if attempt == 0:
@@ -3630,62 +5073,15 @@ class RetrievalEngine:
 
     @staticmethod
     def _trim_graph_anchor(term: str) -> str:
+        """Normalize a graph anchor structurally without hardcoded Chinese wordlists."""
         text = clean_text(term, 80).lower()
         if not text:
             return ""
-        leading_units = (
-            "为什么",
-            "怎么",
-            "什么",
-            "称呼",
-            "叫做",
-            "起因",
-            "原因",
-            "因为",
-            "所以",
-            "关于",
-            "相关",
-            "不爱吃",
-            "爱吃",
-            "不吃",
-            "好吃",
-            "难吃",
-            "吃",
-            "喝",
-            "提到",
-            "提起",
-            "念叨",
-            "当前",
-            "记忆",
-            "总结",
-            "阶段",
-            "会话",
-            "用户",
-            "消息",
-            "回复",
-            "绰号",
-        )
-        trailing_units = leading_units
-        changed = True
-        while changed and len(text) > 1:
-            changed = False
-            for unit in leading_units:
-                if text.startswith(unit) and len(text) > len(unit) + 1:
-                    text = text[len(unit) :]
-                    changed = True
-                    break
-            if changed:
-                continue
-            for unit in trailing_units:
-                if text.endswith(unit) and len(text) > len(unit) + 1:
-                    text = text[: -len(unit)]
-                    changed = True
-                    break
-        edge_chars = "的是了嘛吗呢吧呀哦啊嗯哈我你他她它这那才又还再就和与或但把被给让在对向从到为问说叫想地"
-        return text.strip(edge_chars)
+        return text.strip(" \t\r\n,，。.!！?？~～…、:：;；\"'“”‘’()（）[]【】<>《》-_")
 
     @staticmethod
     def _graph_anchor_quality(term: str) -> float:
+        """Score graph anchor specificity purely by length and character diversity."""
         if not term:
             return 0.0
         score = 1.0 + min(2.0, len(term) * 0.18)
@@ -3695,30 +5091,20 @@ class RetrievalEngine:
             score += 0.65
         if len(term) >= 7:
             score -= 0.55
-        edge_chars = "的是了嘛吗呢吧呀哦啊嗯哈我你他她它这那才又还再就和与或但把被给让在对向从到为问说叫想地"
-        if term[0] in edge_chars:
-            score -= 1.0
-        if term[-1] in edge_chars:
-            score -= 0.7
-        if re.search(r"为什么|怎么|什么|称呼|起因|原因|因为|所以|当前|记忆|总结|会话|用户|消息|回复", term):
-            score -= 1.2
-        if len(term) >= 3 and not re.search(r"[的是了嘛吗呢吧呀哦啊嗯哈我你他她它这那才又还再就和与或但把被给让在对向从到为问说叫想地]", term):
-            score += 0.35
+        unique_ratio = len(set(term)) / max(1, len(term))
         if len(set(term)) <= 1:
             score -= 1.0
+        elif len(term) >= 3 and unique_ratio >= 0.75:
+            score += 0.35
         return score
 
     @staticmethod
     def _is_graph_anchor_noise(term: str) -> bool:
         if not term or len(term) < 2:
             return True
-        if re.fullmatch(r"[的是了嘛吗呢吧呀哦啊嗯哈]+", term):
+        if len(set(term)) <= 1:
             return True
-        if re.fullmatch(
-            r"(?:为什么|怎么|什么|称呼|叫做|起因|原因|因为|所以|关于|相关|当前|记忆|总结|阶段|会话|用户|消息|回复|"
-            r"来源|可见性|现实层|置信|绰号|id|bot)+",
-            term,
-        ):
+        if term in {"id", "bot"}:
             return True
         return False
 
@@ -3738,82 +5124,8 @@ class RetrievalEngine:
 
     @staticmethod
     def _trim_query_scaffold_phrase(phrase: str) -> str:
-        text = clean_text(phrase, 120)
-        prefixes = (
-            "就是当时你一直提什么我才说你是",
-            "就是当时你一直提什么我才说我是",
-            "当时你一直提什么我才说你是",
-            "当时你一直提什么我才说我是",
-            "就是当时你一直提什么才说你是",
-            "就是当时你一直提什么才说我是",
-            "当时你一直提什么才说你是",
-            "当时你一直提什么才说我是",
-            "就是当时你一直提什么",
-            "当时你一直提什么",
-            "我才说你是",
-            "我才说我是",
-            "才说你是",
-            "才说我是",
-            "你再想想为什么说你是",
-            "你再想想为什么说我是",
-            "再想想为什么说你是",
-            "再想想为什么说我是",
-            "你想想为什么说你是",
-            "你想想为什么说我是",
-            "想想为什么说你是",
-            "想想为什么说我是",
-            "你再想一下为什么说你是",
-            "你再想一下为什么说我是",
-            "再想一下为什么说你是",
-            "再想一下为什么说我是",
-            "还记得我为什么说你是",
-            "还记得我为什么说我是",
-            "记得我为什么说你是",
-            "记得我为什么说我是",
-            "为什么说你是",
-            "为什么说我是",
-            "为什么叫你",
-            "为什么叫我",
-            "你再想想",
-            "再想想",
-            "你想想",
-            "想想",
-            "你再想一下",
-            "再想一下",
-            "你想一下",
-            "想一下",
-            "你想一想",
-            "想一想",
-            "你还记得",
-            "我还记得",
-            "还记得",
-            "记得",
-            "明明是",
-            "就是",
-            "原来是",
-            "是",
-        )
-        suffixes = ("是什么", "是啥", "了吗", "吗", "呢", "啊", "呀")
-        changed = True
-        while changed and text:
-            changed = False
-            for prefix in prefixes:
-                if text == prefix:
-                    text = ""
-                    changed = True
-                    break
-                if text.startswith(prefix) and len(text) > len(prefix):
-                    text = text[len(prefix) :]
-                    changed = True
-                    break
-            if changed:
-                continue
-            for suffix in suffixes:
-                if text.endswith(suffix) and len(text) > len(suffix):
-                    text = text[: -len(suffix)]
-                    changed = True
-                    break
-        return text
+        """Return structurally normalized query phrase (semantic matching delegated to Embedding+Rerank)."""
+        return clean_text(phrase, 120).strip(" \t\r\n,，。.!！?？~～…、:：;；\"'“”‘’()（）[]【】<>《》")
 
     @staticmethod
     def _reciprocal_rank_scores(
@@ -3902,6 +5214,9 @@ class RetrievalEngine:
         *,
         include_core_memory: bool = False,
         allow_historical_superseded: bool = False,
+        ctx_env: ScopeEnvelope | None = None,
+        record_env: ScopeEnvelope | None = None,
+        specific_bot_ids: frozenset[str] | set[str] | None = None,
     ) -> tuple[str, str]:
         if is_memory_placeholder(memory):
             return "", "placeholder_memory"
@@ -3925,19 +5240,79 @@ class RetrievalEngine:
             if historical_superseded_candidate
             else memory
         )
-        visible, visibility_reason = self.policy.is_visible(visibility_target, ctx)
+        if ctx_env is not None or record_env is not None or specific_bot_ids is not None:
+            same_record = visibility_target is memory
+            visible, visibility_reason = self.policy.is_visible(
+                visibility_target,
+                ctx,
+                ctx_env=ctx_env,
+                record_env=record_env if same_record else None,
+                specific_bot_ids=specific_bot_ids if same_record else None,
+            )
+        else:
+            visible, visibility_reason = self.policy.is_visible(visibility_target, ctx)
         acl_deny_reason = self._acl_deny_reason(visibility_target, ctx, acl_state)
         if visible:
             if acl_deny_reason:
                 return "", acl_deny_reason
+            if not self.policy.admin_read_all:
+                audience_reason = self._audience_block_reason(visibility_target, ctx, acl_state)
+                if audience_reason:
+                    return "", audience_reason
             return visibility_reason, ""
         if acl_deny_reason:
             return "", acl_deny_reason
+        if visibility_reason == "cross_window_sensitive":
+            return "", visibility_reason
         acl_reason = self._acl_visibility_reason(visibility_target, ctx, visibility_reason, acl_state)
         if acl_reason:
+            if not self.policy.admin_read_all:
+                audience_reason = self._audience_block_reason(visibility_target, ctx, acl_state)
+                if audience_reason:
+                    return "", audience_reason
             return acl_reason, ""
         privacy_reason = self._acl_privacy_guard_reason(visibility_target, ctx, visibility_reason, acl_state)
         return "", privacy_reason or visibility_reason
+
+    def _audience_block_reason(
+        self,
+        memory: MemoryRecord,
+        ctx: SessionContext,
+        acl_state: dict[str, object],
+    ) -> str:
+        if memory.visibility not in {"group_public", "private_pair"}:
+            return ""
+        owner = self._memory_owner(memory)
+        reader = self._reader_window(ctx)
+        if not owner or not reader or owner == reader:
+            return ""
+        if VisibilityPolicy.is_cross_window_sensitive(memory):
+            return "cross_window_sensitive"
+        if reader[0] != "group":
+            return ""
+        allow_pairs = acl_state.get("allow", set())
+        explicit_allowed = (
+            bool(self.policy.enable_acl_rules)
+            and isinstance(allow_pairs, set)
+            and (*owner, *reader) in allow_pairs
+        )
+        bot_ids = set(extract_specific_bot_ids(memory))
+        ctx_bot = clean_text(getattr(ctx, "bot_id", ""), 120)
+        if ctx_bot:
+            bot_ids.add(ctx_bot)
+        is_summary = clean_text(getattr(memory, "memory_type", ""), 64).lower() == "conversation_summary"
+        participants = VisibilityPolicy.public_speakers(memory)
+        speaker = clean_text(getattr(ctx, "user_id", ""), 160)
+        return audience_block(
+            owner,
+            reader,
+            speaker,
+            participants,
+            allowed=explicit_allowed,
+            sensitive=False,
+            bot_ids=bot_ids,
+            is_multi_speaker_summary=is_summary,
+        )
 
     @staticmethod
     def _profile_retrieval_decision(
@@ -4245,6 +5620,38 @@ class RetrievalEngine:
         detail = ",".join(f"{reason}:{count}" for reason, count in top)
         return f"prefiltered_out_of_search_range:{total};{detail}"
 
+    def _group_recall_fallback_reason(self, memory: MemoryRecord, ctx: SessionContext) -> str:
+        """Allow a group turn to retain its own long-term context without query terms.
+
+        Only the current speaker's stable facts and this group's summaries are
+        eligible.  The normal lexical ranking still wins when it has evidence;
+        this is a floor for short, pronoun-heavy group messages.
+        """
+        if clean_text(getattr(ctx, "scope", ""), 40).lower() != "group":
+            return ""
+        slot = self._slot_for_memory(memory, ctx)
+        visibility = clean_text(getattr(memory, "visibility", ""), 60).lower()
+        scope = clean_text(getattr(memory, "scope", ""), 40).lower()
+        current_user = clean_text(getattr(ctx, "user_id", ""), 120)
+        current_group = clean_text(getattr(ctx, "group_id", ""), 120)
+        if slot == "conversation_summary":
+            memory_group = clean_text(getattr(memory, "group_id", ""), 120)
+            if scope == "group" and current_group and memory_group == current_group:
+                return "group_summary_fallback"
+            return ""
+        if slot not in {"user_profile", "stable_memory"}:
+            return ""
+        subject = getattr(memory, "subject", None)
+        subject_kind = clean_text(getattr(subject, "kind", ""), 40).lower()
+        subject_id = clean_text(getattr(subject, "id", ""), 120)
+        if subject_kind != "user" or not current_user or subject_id != current_user:
+            return ""
+        if slot == "stable_memory":
+            if visibility != "shareable":
+                return ""
+            return "group_shareable_stable_fallback"
+        return "group_current_speaker_profile_fallback"
+
     def _slot_for_memory(self, memory: MemoryRecord, ctx: SessionContext) -> str:
         tags = {str(tag).lower() for tag in (memory.tags or [])}
         memory_type = (memory.memory_type or "").lower()
@@ -4257,6 +5664,10 @@ class RetrievalEngine:
             clean_text(getattr(subject, "kind", ""), 40).lower() == "bot"
             and (not subject_id or subject_id in {"self", context_bot_id} or not context_bot_id)
         )
+        # conversation_summary 优先归 summary 槽：避免被 bot_subject/open_loop
+        # 吸进 self_timeline/open_loop，导致群聊与私聊 summary 槽空置。
+        if memory_type == "conversation_summary" or "summary" in tags:
+            return "conversation_summary"
         # Bot-owned records carry a stronger slot signal than generic promise
         # weights.  Calibrating a schedule often raises ``open_loop_weight``
         # because its text contains "tomorrow" or "remind"; that must not move
@@ -4280,11 +5691,7 @@ class RetrievalEngine:
             }
         ):
             return "self_timeline"
-        # conversation_summary 优先归 summary 槽：避免被 open_loop 权重判定
-        # 吸进 open_loop 槽（limit=1）导致 summary 槽空置。群聊总结已在
-        # _memory_is_open_loop 内排除该判定，私聊总结同样应优先归 summary 槽。
-        if memory_type == "conversation_summary" or "summary" in tags:
-            return "conversation_summary"
+        # conversation_summary 已在最前面优先归 summary 槽。
         if self._memory_is_open_loop(memory, metadata):
             return "open_loop"
         if (
@@ -4297,17 +5704,25 @@ class RetrievalEngine:
                 "explicit_memory",
                 "manual_memory",
             }
+            or (memory_type == "assertion" and metadata.get("profile_dimension"))
             or "stable_fact" in tags
             or "relationship_claim" in tags
         ):
             return "user_profile"
-        if memory_type == "conversation_summary" or "summary" in tags:
-            return "conversation_summary"
+        # Cross-window shareable stable facts belong to the long-term bucket,
+        # even though their source scope is private.  They are already filtered
+        # by subject/privacy checks before this point.
+        if memory.visibility == "shareable":
+            return "stable_memory"
         if (
             (ctx.scope == "private" and (memory.visibility == "private_pair" or memory.scope == "private"))
             or (ctx.scope == "group" and (memory.visibility == "group_public" or memory.scope == "group"))
         ):
-            return "current_window"
+            from .temporal_freshness import is_current_window_fresh
+
+            if is_current_window_fresh(memory, ctx):
+                return "current_window"
+            return "stable_memory"
         return "stable_memory"
 
     @staticmethod
@@ -4318,8 +5733,12 @@ class RetrievalEngine:
             except Exception:
                 return 0.0
 
+        from .temporal_freshness import is_forbidden_open_loop_type
+
         tags = {clean_text(tag, 80).lower() for tag in (memory.tags or [])}
         memory_type = clean_text(memory.memory_type, 80).lower()
+        if is_forbidden_open_loop_type(memory_type):
+            return False
         if (
             memory_type == "conversation_summary"
             and (memory.scope == "group" or memory.visibility == "group_public")
@@ -4826,7 +6245,11 @@ class RetrievalEngine:
             start = index + term_len
 
     def _term_document_stats(
-        self, memories: list[MemoryRecord], terms: list[str]
+        self,
+        memories: list[MemoryRecord],
+        terms: list[str],
+        *,
+        _precomputed_haystacks: dict[int, str] | None = None,
     ) -> tuple[dict[str, float], float]:
         """返回 (IDF 表, 平均文档长度)，供 BM25 做长度归一化（R1）。
 
@@ -4840,7 +6263,13 @@ class RetrievalEngine:
         dfs = dict.fromkeys(terms, 0)
         total_length = 0
         for memory in memories:
-            haystack = self._haystack(memory)
+            haystack = (
+                _precomputed_haystacks.get(id(memory))
+                if _precomputed_haystacks is not None
+                else None
+            )
+            if haystack is None:
+                haystack = self._haystack(memory)
             total_length += len("".join(haystack.split()))
             for term in terms:
                 if self._term_frequency(haystack, term) > 0:
@@ -4865,19 +6294,24 @@ class RetrievalEngine:
             shared.put(cache_key, haystack)
             return
         with self._haystack_cache_lock:
-            if len(self._haystack_cache) >= 4096:
+            if len(self._haystack_cache) >= 16384:
                 self._haystack_cache.clear()
             self._haystack_cache[cache_key] = haystack
 
     def _haystack(self, memory: MemoryRecord) -> str:
+        from .topic_segmentation import extract_association_search_parts
+
         cache_key = (memory.id, memory.updated_at)
         cached = self._cached_haystack(cache_key)
         if cached is not None:
             return cached
         metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
+        persona_summary = clean_text(metadata.get("persona_summary", ""), 1000)
+        distinct_persona = persona_summary if persona_summary and persona_summary != clean_text(memory.content, 1000) else ""
+        assoc_parts = extract_association_search_parts(metadata.get("associations"), max_items=8)
         metadata_text_parts = [
             metadata.get("canonical_summary", ""),
-            metadata.get("persona_summary", ""),
+            distinct_persona,
             metadata.get("profile_dimension", ""),
             metadata.get("profile_value", ""),
             metadata.get("normalized_value", ""),
@@ -4890,6 +6324,7 @@ class RetrievalEngine:
             " ".join(str(item) for item in metadata.get("participants", []) if item)
             if isinstance(metadata.get("participants"), list)
             else "",
+            " ".join(assoc_parts) if assoc_parts else "",
         ]
         haystack = " ".join(
             [
@@ -4985,8 +6420,9 @@ class RetrievalEngine:
         lifecycle: LifecycleScore | None = None,
         graph_terms: frozenset[str] = frozenset(),
         out_breakdown: dict[str, Any] | None = None,
+        _precomputed_haystack: str | None = None,
     ) -> tuple[float, str]:
-        haystack = self._haystack(memory)
+        haystack = _precomputed_haystack if _precomputed_haystack is not None else self._haystack(memory)
         compact_haystack = "".join(haystack.split())
         # Keep pure user-query terms strictly separated from 1-hop graph expansion terms
         # so graph-only hits never double-count into BM25 or claim fake cross-channel agreement.

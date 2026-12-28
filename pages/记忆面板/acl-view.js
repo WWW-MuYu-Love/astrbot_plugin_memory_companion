@@ -6,14 +6,15 @@
    纯依赖注入（通过 host 传入 API 与基础组件），同时兼容浏览器与 Node 单测。
    ============================================================ */
 (function (root, factory) {
-  const api = factory();
+  const globalRoot = root || (typeof window !== "undefined" ? window : typeof globalThis !== "undefined" ? globalThis : null);
+  const api = factory(globalRoot);
   if (typeof module === "object" && module && typeof module.exports === "object") {
     module.exports = api;
   }
-  if (root) {
-    root.MemoryAclView = api;
+  if (globalRoot) {
+    globalRoot.MemoryAclView = api;
   }
-})(typeof window !== "undefined" ? window : globalThis, function () {
+})(typeof window !== "undefined" ? window : typeof globalThis !== "undefined" ? globalThis : null, function (root) {
   "use strict";
 
   const SCOPE_SWITCHES = [
@@ -90,10 +91,101 @@
     return text.trim();
   }
 
+  function isLegacyUuidWindow(win) {
+    if (!win) return false;
+    const id = compact(win.id);
+    return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
+  }
+
+  function isWebchatWindow(win) {
+    if (!win) return false;
+    if (compact(win.scope).toLowerCase() !== "private") return false;
+    const id = compact(win.id).toLowerCase();
+    const sess = compact(win.sample_session_id).toLowerCase();
+    if (
+      id.indexOf("bot_personal:") === 0 ||
+      id.indexOf("private_companion") === 0 ||
+      id.indexOf("together_companion") === 0 ||
+      sess.indexOf("bot_personal:") === 0 ||
+      sess.indexOf("private_companion") === 0 ||
+      sess.indexOf("together_companion") === 0
+    ) {
+      return false;
+    }
+    return (
+      compact(win.target_kind).toLowerCase() === "webchat" ||
+      id.indexOf("webchat!") >= 0 ||
+      id.indexOf("webchat:") === 0 ||
+      sess.indexOf("webchat:") === 0 ||
+      sess.indexOf("webchat!") >= 0
+    );
+  }
+
+  function parseWebchatUserAndCid(win) {
+    const candidates = [compact(win && win.id), compact(win && win.sample_session_id)];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const text = candidates[i];
+      if (!text) continue;
+      const idx = text.toLowerCase().indexOf("webchat!");
+      if (idx >= 0) {
+        const parts = text.slice(idx + 8).split("!");
+        const user = compact(parts[0]);
+        const cid = compact(parts[1]);
+        if (user) return { user, cid };
+      }
+    }
+    const id = compact(win && win.id);
+    return { user: id && id.toLowerCase().indexOf("webchat:") !== 0 ? id : "", cid: "" };
+  }
+
+  function formatPromotedWebchatName(win, disambiguate) {
+    const id = compact(win && win.id);
+    const direct = compact(win && win.display_name);
+    if (direct && direct !== id && direct.toLowerCase().indexOf("webchat!") !== 0 && direct.indexOf("网页对话 · ") !== 0) {
+      return direct;
+    }
+    const parsed = parseWebchatUserAndCid(win);
+    const cleaned = cleanFallbackName(win && win.label) || cleanFallbackName(win && win.target_name);
+    const baseUser = (cleaned && cleaned !== id && cleaned.toLowerCase().indexOf("webchat!") !== 0) ? cleaned : parsed.user;
+    if (baseUser) {
+      if (baseUser.indexOf("WebChat · ") === 0) return baseUser;
+      if (disambiguate && parsed.cid) return "WebChat · " + baseUser + " (" + parsed.cid.slice(0, 6) + ")";
+      return "WebChat · " + baseUser;
+    }
+    return id ? "WebChat · " + id.slice(0, 8) : "WebChat";
+  }
+
+  function hasExternalRealWindows(windows) {
+    return (Array.isArray(windows) ? windows : []).some((win) => {
+      if (!win) return false;
+      const id = compact(win.id).toLowerCase();
+      const sess = compact(win.sample_session_id).toLowerCase();
+      const rawCat = compact(win.window_category).toLowerCase();
+      if (
+        rawCat === "bot_personal_archive" ||
+        rawCat === "companion_bridge" ||
+        id.indexOf("bot_personal:") === 0 ||
+        id.indexOf("private_companion") === 0 ||
+        id.indexOf("together_companion") === 0 ||
+        sess.indexOf("bot_personal:") === 0 ||
+        sess.indexOf("private_companion") === 0 ||
+        sess.indexOf("together_companion") === 0
+      ) {
+        return false;
+      }
+      if (isWebchatWindow(win) || isLegacyUuidWindow(win)) return false;
+      if (typeof win.is_system === "boolean") return !win.is_system;
+      return true;
+    });
+  }
+
   function windowDisplayName(win) {
     if (!win) return "未命名窗口";
     const direct = compact(win.display_name);
     if (direct) return direct;
+    if (isWebchatWindow(win) && !isSystemWindow(win)) {
+      return formatPromotedWebchatName(win, false);
+    }
     const cleaned = cleanFallbackName(win.label) || cleanFallbackName(win.target_name);
     if (cleaned) return cleaned;
     return compact(win.id) || "未命名窗口";
@@ -178,15 +270,55 @@
     const systemWindows = [];
     const byKey = {};
     let systemRuleCount = 0;
+    const externalExists = hasExternalRealWindows(list);
+    const allowedWebchatKeys = {};
+    ruleList.forEach((rule) => {
+      if (rule && rule.enabled !== false && compact(rule.effect).toLowerCase() === "allow") {
+        if (compact(rule.owner_scope).toLowerCase() === "private" && compact(rule.owner_id)) {
+          allowedWebchatKeys[winKey("private", rule.owner_id)] = true;
+        }
+        if (compact(rule.reader_scope).toLowerCase() === "private" && compact(rule.reader_id)) {
+          allowedWebchatKeys[winKey("private", rule.reader_id)] = true;
+        }
+      }
+    });
 
-    list.forEach((win) => {
+    const promotedWebchatUserCounts = {};
+    const resolvedItems = list.map((win) => {
       const key = winKey(win.scope, win.id);
-      byKey[key] = win;
-      if (isSystemWindow(win)) {
-        systemWindows.push(win);
-        systemRuleCount += (outDeg[key] || 0) + (inDeg[key] || 0);
+      if (!isWebchatWindow(win)) {
+        return { key, win, promotedWebchat: false, sys: isSystemWindow(win), webUserKey: "" };
+      }
+      const explicitBound =
+        win.webchat_bound === true ||
+        (typeof win.is_system === "boolean" && win.is_system === false) ||
+        (compact(win.window_category).toLowerCase() === "private" && win.is_system !== true) ||
+        (typeof win.is_system !== "boolean" && (win.has_custom_policy === true || Boolean(allowedWebchatKeys[key])));
+      const isActive = win.memory_count === undefined ? true : Number(win.memory_count) > 0;
+      const shouldPromote = externalExists ? explicitBound : (explicitBound || isActive);
+      const webUserKey = shouldPromote ? parseWebchatUserAndCid(win).user.toLowerCase() : "";
+      if (shouldPromote && webUserKey) {
+        promotedWebchatUserCounts[webUserKey] = (promotedWebchatUserCounts[webUserKey] || 0) + 1;
+      }
+      return { key, win, promotedWebchat: shouldPromote, sys: !shouldPromote, webUserKey };
+    });
+
+    resolvedItems.forEach((entry) => {
+      let item = entry.win;
+      if (entry.promotedWebchat) {
+        const disambiguate = Boolean(entry.webUserKey && promotedWebchatUserCounts[entry.webUserKey] > 1);
+        item = Object.assign({}, item, {
+          window_category: "private",
+          is_system: false,
+          display_name: formatPromotedWebchatName(item, disambiguate),
+        });
+      }
+      byKey[entry.key] = item;
+      if (entry.sys) {
+        systemWindows.push(item);
+        systemRuleCount += (outDeg[entry.key] || 0) + (inDeg[entry.key] || 0);
       } else {
-        realWindows.push(win);
+        realWindows.push(item);
       }
     });
 
@@ -261,6 +393,7 @@
   function effectiveBadgeMeta(verdict, ownerScope, readerScope) {
     const st = compact(verdict && verdict.effective_state);
     const isP2G = ownerScope === "private" && readerScope === "group";
+    const isG2G = ownerScope === "group" && readerScope === "group";
     if (st === "explicit_allow_redundant") {
       return {
         text: "实际可读 · 显式允许（冗余）",
@@ -271,14 +404,26 @@
     }
     if (st === "explicit_allow") {
       return {
-        text: isP2G ? "有条件可读 · 仅限本人相关" : "实际可读 · 显式允许",
-        shortText: isP2G ? "仅本人可读" : "显式允许",
+        text: isP2G
+          ? "有条件可读 · 仅限本人相关"
+          : isG2G
+          ? "完整可读 · 已开启跨群共享"
+          : "实际可读 · 显式允许",
+        shortText: isP2G ? "仅本人可读" : isG2G ? "已开启共享" : "显式允许",
         tone: isP2G ? "accent" : "ok",
         rowClass: "is-readable",
       };
     }
     if (st === "implicit_allow") {
       const code = compact(verdict && verdict.reason_code);
+      if (isG2G && code !== "group_public_allowed_in_private") {
+        return {
+          text: "仅随人可读 · 完整共享需允许",
+          shortText: "仅随人可读",
+          tone: "accent",
+          rowClass: "is-readable",
+        };
+      }
       const why = code === "group_public_allowed_in_private" ? "全局私聊可见群" : "群间默认互通";
       return {
         text: "实际可读 · " + why,
@@ -568,17 +713,36 @@
         }
       });
       const realGroupKeySet = new Set(part.realGroups.map((g) => winKey("group", g.id)));
+      const openGroups = part.realGroups.filter((g) => !keptIsolatedKeys.has(winKey("group", g.id)));
+      const ruleMap = indexRules(rules);
       rules.forEach((rule) => {
         if (compact(rule.owner_scope) !== "group" || compact(rule.reader_scope) !== "group") return;
         const ok = winKey("group", rule.owner_id);
         const rk = winKey("group", rule.reader_id);
         if (!realGroupKeySet.has(ok) || !realGroupKeySet.has(rk)) return;
         if (keptIsolatedKeys.has(ok) || keptIsolatedKeys.has(rk)) return;
-        if (compact(rule.id)) {
-          // Removing both deny rules and now-redundant allow rules restores clean group-to-group mutual default
+        if (compact(rule.effect) === "deny" && compact(rule.id)) {
           delete_rule_ids.push(compact(rule.id));
         }
       });
+      for (let i = 0; i < openGroups.length; i += 1) {
+        for (let j = 0; j < openGroups.length; j += 1) {
+          if (i === j) continue;
+          const oid = compact(openGroups[i].id);
+          const rid = compact(openGroups[j].id);
+          const existing = ruleMap[winKey("group", oid) + ">" + winKey("group", rid)];
+          if (!existing || compact(existing.effect) !== "allow") {
+            upsert_rules.push({
+              owner_scope: "group",
+              owner_id: oid,
+              reader_scope: "group",
+              reader_id: rid,
+              effect: "allow",
+              enabled: true,
+            });
+          }
+        }
+      }
       return { upsert_rules, delete_rule_ids, upsert_policies, delete_policies };
     }
 
@@ -946,6 +1110,7 @@
     // 1. Group <-> Group posture
     let g2gTotal = 0;
     let g2gAllowed = 0;
+    let g2gExplicitAllowed = 0;
     const isolatedGroups = [];
     groups.forEach((g) => {
       const gk = winKey("group", g.id);
@@ -959,6 +1124,9 @@
         if (vOut && vOut.effective_allowed) {
           g2gAllowed += 1;
           anyLink = true;
+          if (compact(vOut.effective_state) === "explicit_allow" || compact(vOut.effective_state) === "explicit_allow_redundant") {
+            g2gExplicitAllowed += 1;
+          }
         }
         if (vIn && vIn.effective_allowed) anyLink = true;
       });
@@ -1022,6 +1190,7 @@
       privateCount: privates.length,
       g2gTotal,
       g2gAllowed,
+      g2gExplicitAllowed,
       isolatedGroups,
       g2pTotal,
       g2pAllowed,
@@ -1042,22 +1211,27 @@
     // Card 1: Group <-> Group
     let g2gBadge = badgeFn("群数量不足", "");
     let g2gSummary = "目前只有 " + p.groupCount + " 个真实群聊，加入更多群后可在此一键配置互通或隔离。";
-    const g2gAllOpen = p.g2gTotal > 0 && p.g2gAllowed === p.g2gTotal;
+    const g2gExplicitCount = Number(p.g2gExplicitAllowed || 0);
+    const g2gAllOpen = p.g2gTotal > 0 && g2gExplicitCount === p.g2gTotal;
+    const g2gAllImplicitOnly = p.g2gTotal > 0 && p.g2gAllowed === p.g2gTotal && g2gExplicitCount === 0;
     const g2gAllIso = p.g2gTotal > 0 && p.g2gAllowed === 0;
     if (p.groupCount >= 2) {
       if (g2gAllOpen) {
         g2gBadge = badgeFn("全部互通", "ok");
-        g2gSummary = "当前 " + p.groupCount + " 个真实群聊已全部互通，在任一群聊都可想起其他群的公共记忆。";
+        g2gSummary = "当前 " + p.groupCount + " 个真实群聊已开启显式跨群共享，在任一群聊均可查阅其他群的摘要与群友公开记录。";
       } else if (g2gAllIso) {
         g2gBadge = badgeFn("全部隔离", "accent");
         g2gSummary = "当前 " + p.groupCount + " 个真实群聊已彼此完全隔离，互不串话。";
+      } else if (g2gAllImplicitOnly) {
+        g2gBadge = badgeFn("仅随人可读", "accent");
+        g2gSummary = "当前 " + p.groupCount + " 个真实群聊处于默认模式（仅本人公开资料随人可见）；如需共享完整群聊摘要与群友记录，请显式开启跨群共享。";
       } else {
         const isoNames = p.isolatedGroups.slice(0, 2).map(windowDisplayName).join("、");
         g2gBadge = badgeFn("部分互通", "warn");
         g2gSummary = p.isolatedGroups.length
-          ? "当前 " + (p.groupCount - p.isolatedGroups.length) + " 个群互通，" + p.isolatedGroups.length + " 个群已隔离" +
+          ? "当前已开启 " + g2gExplicitCount + " / " + p.g2gTotal + " 对显式跨群共享，" + p.isolatedGroups.length + " 个群已隔离" +
             (isoNames ? "（" + escHtml(isoNames) + (p.isolatedGroups.length > 2 ? " 等" : "") + "）" : "") + "。"
-          : "当前有 " + p.g2gAllowed + " / " + p.g2gTotal + " 对群聊方向互通，其余已拦截。";
+          : "当前已开启 " + g2gExplicitCount + " / " + p.g2gTotal + " 对显式跨群共享，其余方向仍按默认随人模式或已拦截。";
       }
     }
 
@@ -1231,6 +1405,7 @@
     const reasonText = compact(verdict && verdict.reason_zh);
     const condNote = compact(verdict && verdict.conditional_note);
 
+    const isG2G = ownerScope === "group" && readerScope === "group";
     return (
       '<div class="acl-peer-row ' + eff.rowClass + '">' +
         '<div class="acl-peer-info">' +
@@ -1252,7 +1427,7 @@
             ' data-rule-id="' + escHtml(ruleId) + '">跟随默认</button>' +
           '<button class="acl-seg-btn' + (explicit === "allow" ? " is-active" : "") + '" data-tone="ok" type="button"' +
             ' data-acl-set="allow" data-dir="' + direction + '" data-peer="' + escHtml(peerKey) + '"' +
-            ' data-rule-id="' + escHtml(ruleId) + '">允许</button>' +
+            ' data-rule-id="' + escHtml(ruleId) + '">' + (isG2G ? "允许跨群共享" : "允许") + "</button>" +
           '<button class="acl-seg-btn' + (explicit === "deny" ? " is-active" : "") + '" data-tone="danger" type="button"' +
             ' data-acl-set="deny" data-dir="' + direction + '" data-peer="' + escHtml(peerKey) + '"' +
             ' data-rule-id="' + escHtml(ruleId) + '">拒绝</button>' +
@@ -1488,8 +1663,8 @@
               "<span>" + escHtml(fmtInt(selected.memory_count)) + " 条记忆</span>" +
             "</div>" +
           "</div>" +
-          heroActionPill +
         "</div>" +
+        heroActionPill +
       "</div>" +
       '<div class="acl-posture-box">' + postureSummary + "</div>" +
       (presetButtons.length
@@ -2018,8 +2193,19 @@
     return false;
   }
 
+  function getAclModalFocusables(container) {
+    if (!container || typeof container.querySelectorAll !== "function") return [];
+    const sel = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(container.querySelectorAll(sel)).filter((el) => {
+      if (!el || el.hidden) return false;
+      if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+      return true;
+    });
+  }
+
   function openModal(title, bodyHtml, footerHtml, onMount) {
     closeActiveModals();
+    const prevFocus = typeof document !== "undefined" ? document.activeElement : null;
     const overlay = document.createElement("div");
     overlay.className = "acl-modal-overlay";
     overlay.dataset.aclModal = "1";
@@ -2042,6 +2228,13 @@
       document.removeEventListener("keydown", onEsc);
       document.removeEventListener("compositionstart", onCompStart, true);
       document.removeEventListener("compositionend", onCompEnd, true);
+      if (
+        prevFocus &&
+        typeof prevFocus.focus === "function" &&
+        (typeof document === "undefined" || !document.contains || document.contains(prevFocus))
+      ) {
+        try { prevFocus.focus({ preventScroll: true }); } catch (_) { try { prevFocus.focus(); } catch (__) {} }
+      }
     };
     const onEsc = (ev) => {
       if (isAclImeComposing(ev, modalImeState)) return;
@@ -2049,6 +2242,23 @@
         ev.preventDefault();
         if (typeof ev.stopPropagation === "function") ev.stopPropagation();
         close();
+        return;
+      }
+      if (ev.key === "Tab") {
+        const focusables = getAclModalFocusables(overlay);
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const cur = typeof document !== "undefined" ? document.activeElement : null;
+        if (ev.shiftKey) {
+          if (!cur || cur === first || !overlay.contains(cur)) {
+            ev.preventDefault();
+            try { last.focus({ preventScroll: true }); } catch (_) { last.focus(); }
+          }
+        } else if (!cur || cur === last || !overlay.contains(cur)) {
+          ev.preventDefault();
+          try { first.focus({ preventScroll: true }); } catch (_) { first.focus(); }
+        }
       }
     };
     overlay.addEventListener("click", (ev) => {
@@ -2060,6 +2270,14 @@
     document.addEventListener("keydown", onEsc);
     document.body.appendChild(overlay);
     if (typeof onMount === "function") onMount(overlay, close);
+    const activeNow = typeof document !== "undefined" ? document.activeElement : null;
+    if (!activeNow || !overlay.contains(activeNow)) {
+      const focusables = getAclModalFocusables(overlay);
+      const first = focusables[0];
+      if (first && typeof first.focus === "function") {
+        try { first.focus({ preventScroll: true }); } catch (_) { try { first.focus(); } catch (__) {} }
+      }
+    }
     return close;
   }
 
@@ -3028,6 +3246,8 @@
     inferWindowCategory,
     windowCategoryMeta,
     isSystemWindow,
+    isWebchatWindow,
+    hasExternalRealWindows,
     partitionWindows,
     indexEffectivePairs,
     indexRules,

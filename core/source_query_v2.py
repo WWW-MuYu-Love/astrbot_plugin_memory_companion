@@ -64,8 +64,6 @@ def _parse(parameters: dict[str, Any], cursor: str, limit: Any) -> tuple[str, st
         raise SourceQueryError("unknown_parameter")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise SourceQueryError("range_batch_uses_server_budget")
-    if cursor and limit != 0:
-        raise SourceQueryError("cursor_requires_no_query_parameters")
     if (parameters.get("terms") not in (None, [])
             or parameters.get("source_ref", "") != ""
             or parameters.get("direction", "around") != "around"
@@ -76,7 +74,8 @@ def _parse(parameters: dict[str, Any], cursor: str, limit: Any) -> tuple[str, st
     if cursor:
         if not re.fullmatch(r"srcb_[A-Za-z0-9_-]+", cursor):
             raise SourceQueryError("cursor_invalid")
-        if action != "search" or parameters.get("start_at", "") != "" or parameters.get("end_at", "") != "":
+        norm_action = "search" if (action is None or (isinstance(action, str) and action.strip() in ("", "cursor"))) else action
+        if norm_action != "search" or parameters.get("start_at", "") != "" or parameters.get("end_at", "") != "":
             raise SourceQueryError("cursor_requires_no_query_parameters")
         return "", ""
     if action != "range_batch":
@@ -155,6 +154,15 @@ async def query_range_batch(service: Any, event: Any, *, cursor: str = "", limit
             event, ctx, signature, allow_source_fallback=True,
         )
         if not budget["accepted"]:
+            if budget.get("retryable") is False or budget.get("error") == "navigation step budget exhausted":
+                payload = rejected(
+                    budget["error"],
+                    hint="本轮检索步数预算已用尽，禁止再次调用 memory_companion_sources，请立即根据已有信息作答。",
+                )
+                payload["retryable"] = False
+                payload["retry_allowed"] = False
+                payload["next_action"] = str(budget.get("next_action") or "stop_navigating_and_answer_now")
+                return payload
             raise SourceQueryError(budget["error"])
         expires_at = previous["expires_at"] if previous else started + 120.0
         expires_label = previous["expires_label"] if previous else datetime.fromtimestamp(

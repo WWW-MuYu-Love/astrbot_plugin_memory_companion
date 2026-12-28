@@ -31,6 +31,37 @@ OPEN_LOOP_TAGS = frozenset({"open_loop", "promise", "todo", "unfinished", "emoti
 OPEN_LOOP_CLOSED_STATUSES = frozenset({"resolved", "closed", "completed", "cancelled"})
 REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS = 30.0
 REINFORCEMENT_HEAT_ZERO_EPSILON = 0.001
+TRANSIENT_TOOL_CLAIM_HALF_LIFE_DAYS = 3.0
+_SPECULATIVE_LIFECYCLE_STANCES = frozenset({
+    "hypothetical",
+    "speculative",
+    "speculation",
+    "uncertain",
+    "unverified",
+    "guess",
+    "conjecture",
+    "suspicion",
+})
+
+
+def is_transient_tool_claim(memory: MemoryRecord) -> bool:
+    """Return True when a memory records a transient tool/plugin failure or unavailability claim."""
+    metadata = _metadata(memory)
+    if metadata.get("transient_tool_failure") is True or metadata.get("tool_availability_claim") is True:
+        return True
+    tags = {clean_text(tag, 64).lower() for tag in (getattr(memory, "tags", None) or [])}
+    return "transient_tool_failure" in tags
+
+
+def is_speculative_memory(memory: MemoryRecord) -> bool:
+    """Return True when a memory is marked speculative/hypothetical rather than a verified fact."""
+    metadata = _metadata(memory)
+    for key in ("summary_epistemic_stance", "epistemic_stance"):
+        stance = clean_text(metadata.get(key), 40).lower().replace("-", "_").replace(" ", "_")
+        if stance in _SPECULATIVE_LIFECYCLE_STANCES:
+            return True
+    tags = {clean_text(tag, 64).lower() for tag in (getattr(memory, "tags", None) or [])}
+    return "speculative" in tags
 
 
 def compute_decayed_reinforcement(
@@ -187,6 +218,97 @@ def _durability(memory: MemoryRecord) -> str:
     return "normal"
 
 
+def is_memory_lifecycle_eligible(
+    memory: MemoryRecord,
+    ctx: SessionContext,
+    *,
+    now: datetime | None = None,
+    admin_read_all: bool = False,
+    historical_window: tuple[datetime, datetime] | None = None,
+    context_bot_id: str | None = None,
+    context_persona_id: str | None = None,
+) -> bool:
+    """Exact boolean eligibility gate matching ``evaluate_memory_lifecycle(...).eligible``.
+
+    Skips decay half-life, tag-set parsing, and salience math when the caller only
+    needs the boolean eligibility filter (e.g. corpus-wide vector selection).
+    """
+    current = now if isinstance(now, datetime) and now.tzinfo is not None else (_moment(now) if now is not None else datetime.now(timezone.utc))
+    if current is None:
+        current = datetime.now(timezone.utc)
+    raw_status = _field(memory, "validity_status", "active")
+    status = raw_status if (isinstance(raw_status, str) and raw_status in ACTIVE_STATUSES) else (clean_text(raw_status, 32).lower() or "active")
+    raw_vf = _field(memory, "valid_from", "")
+    raw_vt = _field(memory, "valid_to", "")
+    valid_from = _moment(raw_vf) if raw_vf else None
+    valid_to = _moment(raw_vt) if raw_vt else None
+    historical_superseded = False
+    if status == "superseded" and historical_window is not None:
+        raw_start, raw_end = historical_window
+        win_start = _moment(raw_start)
+        win_end = _moment(raw_end)
+        eff_start = valid_from or _moment(getattr(memory, "occurred_at", "")) or _moment(getattr(memory, "created_at", ""))
+        eff_end = valid_to
+        if (
+            win_start is not None
+            and win_end is not None
+            and win_start <= win_end
+            and eff_start is not None
+            and eff_end is not None
+            and eff_start <= eff_end
+            and eff_start < win_end
+            and eff_end > win_start
+        ):
+            historical_superseded = True
+    if not historical_superseded and (status in NON_RETRIEVABLE_STATUSES or status not in ACTIVE_STATUSES):
+        return False
+
+    if not historical_superseded:
+        if valid_from is not None and current < valid_from:
+            return False
+        if valid_to is not None and current >= valid_to:
+            return False
+        raw_expires_at = _metadata(memory).get("expires_at")
+        if raw_expires_at:
+            exp_clean = clean_text(raw_expires_at, 96)
+            if exp_clean:
+                expires_at = _moment(exp_clean)
+                if expires_at is None or current >= expires_at:
+                    return False
+        if _is_dedicated_open_loop(memory) and open_loop_expired(memory, now=current):
+            return False
+
+    raw_sens = _field(memory, "sensitivity", "internal")
+    if raw_sens == "restricted" or (
+        isinstance(raw_sens, str) and raw_sens != "internal" and clean_text(raw_sens, 32).lower() == "restricted"
+    ):
+        return False
+
+    owner_bot_id = clean_text(_field(memory, "owner_bot_id", ""), 160)
+    if owner_bot_id and owner_bot_id != "self":
+        platform_id = clean_text(_field(memory, "platform", ""), 160)
+        if platform_id and owner_bot_id.casefold() == platform_id.casefold() and platform_id.casefold() != "webchat":
+            owner_bot_id = ""
+        if owner_bot_id:
+            ctx_bot = context_bot_id if context_bot_id is not None else clean_text(getattr(ctx, "bot_id", ""), 160)
+            if not ctx_bot:
+                if not admin_read_all:
+                    return False
+            elif owner_bot_id != ctx_bot:
+                return False
+    raw_persona = _field(memory, "persona_id", "")
+    if raw_persona:
+        persona_id = clean_text(raw_persona, 96)
+        if persona_id and persona_id != "legacy":
+            ctx_persona = context_persona_id if context_persona_id is not None else clean_text(getattr(ctx, "persona_id", ""), 96)
+            if not ctx_persona:
+                if not admin_read_all:
+                    return False
+            elif persona_id != ctx_persona:
+                return False
+    return True
+
+
 def evaluate_memory_lifecycle(
     memory: MemoryRecord,
     ctx: SessionContext,
@@ -221,6 +343,12 @@ def evaluate_memory_lifecycle(
             historical_superseded = True
     if not historical_superseded and (status in NON_RETRIEVABLE_STATUSES or status not in ACTIVE_STATUSES):
         return LifecycleScore(False, f"validity={status}", 0.0, 0.0, 0.0)
+    if (
+        not historical_superseded
+        and _metadata(memory).get("stale") is True
+        and clean_text(_metadata(memory).get("stale_reason"), 48) == "fuzzy_correction_cascade"
+    ):
+        return LifecycleScore(False, "validity=stale_correction_cascade", 0.0, 0.0, 0.0)
 
     if not historical_superseded:
         if valid_from is not None and current < valid_from:
@@ -243,7 +371,7 @@ def evaluate_memory_lifecycle(
 
     owner_bot_id = clean_text(_field(memory, "owner_bot_id", ""), 160)
     platform_id = clean_text(_field(memory, "platform", ""), 160)
-    if owner_bot_id and platform_id and owner_bot_id.casefold() == platform_id.casefold():
+    if owner_bot_id and platform_id and owner_bot_id.casefold() == platform_id.casefold() and platform_id.casefold() != "webchat":
         owner_bot_id = ""
     context_bot_id = clean_text(getattr(ctx, "bot_id", ""), 160)
     # Empty, ``self``, or a platform label does not identify a specific bot.
@@ -264,6 +392,18 @@ def evaluate_memory_lifecycle(
 
     durability = _durability(memory)
     half_life = HALF_LIFE_DAYS[durability]
+    meta_dict = _metadata(memory)
+    tag_set = {clean_text(tag, 64).lower() for tag in (getattr(memory, "tags", None) or [])}
+    manually_protected = bool(meta_dict.get("memory_tier_manual")) or bool(
+        tag_set & {"pinned", "manual_keep", "never_forget"}
+    )
+    is_transient_tool = is_transient_tool_claim(memory)
+    is_speculative = is_speculative_memory(memory)
+    if not manually_protected:
+        if is_transient_tool:
+            half_life = min(half_life, TRANSIENT_TOOL_CLAIM_HALF_LIFE_DAYS)
+        elif is_speculative:
+            half_life = min(half_life, HALF_LIFE_DAYS["short"])
     occurred = _moment(memory.occurred_at or memory.updated_at or memory.created_at)
     age_days = max(0.0, (current - occurred).total_seconds() / 86400.0) if occurred else 0.0
     decay_factor = 1.0 if math.isinf(half_life) else math.exp(-math.log(2.0) * age_days / half_life)
@@ -283,6 +423,12 @@ def evaluate_memory_lifecycle(
         # 数值恰好相等不算：MemoryRecord 的默认 salience 可能正好等于 importance。
         salience_is_copy = False
     reinforcement = clamp_float(_field(memory, "reinforcement_score", 0.0), default=0.0)
+    if not manually_protected:
+        if is_transient_tool:
+            salience = min(salience, 0.35)
+            reinforcement = min(reinforcement, 0.20)
+        elif is_speculative:
+            salience = min(salience, 0.45)
     status_tag = "superseded_historical" if historical_superseded else "active"
     return LifecycleScore(
         True,

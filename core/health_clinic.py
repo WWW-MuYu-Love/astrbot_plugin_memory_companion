@@ -45,6 +45,21 @@ from typing import Any, Iterable, Sequence
 import unicodedata
 
 from .backup_manager import BackupError, BackupIntegrityError
+from .clinic_tool_availability import (
+    DAILY_LIFE_PROTOTYPE_ANCHORS,
+    DEFAULT_TOOL_CLAIM_MIN_MARGIN,
+    DEFAULT_TOOL_CLAIM_MIN_SIMILARITY,
+    PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM,
+    TOOL_AVAILABILITY_PROTOTYPE_METADATA_KEY,
+    TOOL_FAILURE_PROTOTYPE_ANCHORS,
+    apply_legacy_tool_availability_claims_sync,
+    build_legacy_tool_claim_preview_fields,
+    inspect_legacy_tool_availability_claims,
+    save_tool_availability_prototype_sync,
+    scan_legacy_tool_availability_claims,
+    warm_tool_availability_prototype,
+)
+from .companion_identity import apply_qq_companion_repair, plan_qq_companion_repairs
 from .identity import is_cron_system_prompt_text, is_synthetic_bot_id
 from .models import clean_text, json_dumps, json_loads, utc_now
 from .shadow_embedding import (
@@ -85,6 +100,7 @@ HEALTH_CLINIC_PROBES: tuple[str, ...] = (
     PROBE_GHOST_PERSON_WEIGHT_ROWS,
     PROBE_META_NARRATIVE_POLLUTION,
     PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS,
+    PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM,
 )
 
 HEALTH_CLINIC_PROBE_SET: frozenset[str] = frozenset(HEALTH_CLINIC_PROBES)
@@ -430,6 +446,7 @@ def _inspect_onebot_platform_alias_conflict(
     conn: sqlite3.Connection,
     *,
     include_payload: bool = True,
+    service: Any = None,
 ) -> dict[str, Any]:
     has_timeline = _table_exists(conn, "timeline")
     has_batches = _table_exists(conn, "summary_batches")
@@ -476,6 +493,14 @@ def _inspect_onebot_platform_alias_conflict(
             }
             session_buckets[key] = bucket
         return bucket
+
+    qq_repairs = {}
+    if has_timeline and has_batches and has_batch_events and _table_exists(conn, "memories"):
+        get_config = getattr(getattr(service, "config", None), "str", None)
+        aliases = json_loads(get_config("identity.companion_bot_aliases", "{}"), {}) if get_config else {}
+        qq_repairs = plan_qq_companion_repairs(conn, aliases if isinstance(aliases, dict) else {})
+        for sid in qq_repairs:
+            bucket_for(sid, "private")
 
     batch_rows: list[Any] = []
     if has_batches:
@@ -709,7 +734,7 @@ def _inspect_onebot_platform_alias_conflict(
     batch_update_count = 0
     conflict_session_ids: list[str] = []
 
-    for (_sid, _scope), b in sorted(session_buckets.items()):
+    for (sid, scope), b in sorted(session_buckets.items()):
         # 1) Platform alias conflict detection (existing logic)
         counts: Counter[str] = b["platform_counts"]
         observed_platforms = sorted(counts.keys())
@@ -731,7 +756,16 @@ def _inspect_onebot_platform_alias_conflict(
 
         bot_conflict_kind = ""
         canonical_bot = ""
-        if len(all_real_bots) == 1 and (synthetic_total > 0 or b["has_bot_conflict_error"]):
+        repair = qq_repairs.get(sid) if scope == "private" else None
+        if repair and set(all_real_bots) - {repair.source, repair.target}:
+            # Leave ambiguous windows to the existing multi-account isolation path.
+            del qq_repairs[sid]
+            repair = None
+        if repair:
+            bot_conflict_kind = "qq_companion_alias"
+            canonical_bot = repair.target
+            canonical_platform = repair.platform
+        elif len(all_real_bots) == 1 and (synthetic_total > 0 or b["has_bot_conflict_error"]):
             bot_conflict_kind = "synthetic_bot_pollution"
             canonical_bot = all_real_bots[0]
         elif len(unassigned_real_bots) >= 2:
@@ -815,6 +849,9 @@ def _inspect_onebot_platform_alias_conflict(
 
         batches_to_fix: list[tuple[str, str, str, str, str, dict[str, Any]]] = []
         for bid, (plat, state, last_error, meta) in b["batches"].items():
+            if repair and bid in repair.batch_ids:
+                batches_to_fix.append((bid, repair.platform, canonical_bot, state, last_error, meta))
+                continue
             need_plat = has_platform_alias_conflict and (
                 (plat and plat != canonical_platform) or last_error == "platform_conflict"
             )
@@ -837,7 +874,8 @@ def _inspect_onebot_platform_alias_conflict(
         n_batches_to_fix = len(batches_to_fix)
 
         if (
-            n_plat_rows == 0
+            not repair
+            and n_plat_rows == 0
             and n_bot_rows == 0
             and n_cron_discards == 0
             and n_split_batches == 0
@@ -881,6 +919,9 @@ def _inspect_onebot_platform_alias_conflict(
                 "canonical_platform": canonical_platform,
                 "observed_bots": all_real_bots,
                 "canonical_bot": canonical_bot,
+                "qq_proactive_memories": len(repair.proactive_ids) if repair else 0,
+                "qq_shared_experiences": len(repair.memory_ids - repair.proactive_ids) if repair else 0,
+                "qq_companion_events": len(repair.timeline_ids) if repair else 0,
                 "timeline_rows_to_update": n_plat_rows,
                 "bot_rows_to_update": n_bot_rows,
                 "cron_rows_to_discard": n_cron_discards,
@@ -892,6 +933,7 @@ def _inspect_onebot_platform_alias_conflict(
 
     return {
         "sessions": conflicted_sessions,
+        "qq_repairs": qq_repairs,
         "timeline_row_updates": timeline_row_updates,
         "timeline_bot_updates": timeline_bot_updates,
         "timeline_cron_discards": timeline_cron_discards,
@@ -909,6 +951,12 @@ def _inspect_onebot_platform_alias_conflict(
 def _describe_probe1_session_detail(item: dict[str, Any]) -> str:
     parts: list[str] = []
     kinds = item.get("conflict_kinds") or []
+    if "qq_companion_alias" in kinds:
+        parts.append(
+            f"将陪伴小屋的 {item['qq_proactive_memories']} 条主动消息、"
+            f"{item['qq_shared_experiences']} 条共同经历和 {item['qq_companion_events']} 条时间线"
+            f"归回该 QQ 私聊的 {item['canonical_bot']}"
+        )
     if "platform_alias" in kinds:
         parts.append(
             f"平台混用 {', '.join(item['observed_platforms'])} → 统一为 {item['canonical_platform']}"
@@ -933,8 +981,10 @@ def _describe_probe1_session_detail(item: dict[str, Any]) -> str:
     return "；".join(parts) or "检测到会话身份一致性冲突"
 
 
-def _scan_onebot_platform_alias_conflict(conn: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
-    raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=False)
+def _scan_onebot_platform_alias_conflict(
+    conn: sqlite3.Connection, *, service: Any = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=False, service=service)
     sessions = raw["sessions"]
     n_sessions = len(sessions)
     n_rows = int(raw.get("timeline_row_update_count", 0))
@@ -961,6 +1011,12 @@ def _scan_onebot_platform_alias_conflict(conn: sqlite3.Connection) -> tuple[dict
         for item in sessions[:MAX_SCAN_SAMPLES]
     ]
     detail_bits: list[str] = []
+    n_proactive = sum(item["qq_proactive_memories"] for item in sessions)
+    n_shared = sum(item["qq_shared_experiences"] for item in sessions)
+    if n_proactive:
+        detail_bits.append(f"{n_proactive} 条 QQ 私聊主动消息待统一归属")
+    if n_shared:
+        detail_bits.append(f"{n_shared} 条 QQ 私聊共同经历待统一归属")
     if n_rows:
         detail_bits.append(f"{n_rows} 条平台别名待统一")
     if n_bot_rows or n_cron_discards:
@@ -977,8 +1033,8 @@ def _scan_onebot_platform_alias_conflict(conn: sqlite3.Connection) -> tuple[dict
     probe = _build_probe_item(
         probe_id=PROBE_ONEBOT_ALIAS_CONFLICT,
         title_zh="会话身份一致性冲突（平台别名 / 机器人标识 bot_conflict）",
-        description_zh="检查未总结时间线与活跃摘要批次中是否混杂 OneBot 历史平台别名、AstrBot 4.30 定时唤醒合成 bot_id='astrbot' 污染或多真实机器人换号混窗。",
-        action_hint_zh="统一平台别名、无损归正合成 bot_id 污染（定时模板逻辑排除不物理删除），多真实 Bot 按号独立分批绝不跨号合并。",
+        description_zh="检查 QQ 私聊主动消息和共同经历的归属、OneBot 历史平台别名、定时唤醒合成标识和多机器人混窗。",
+        action_hint_zh="根据同一窗口的原生聊天核对陪伴事件，统一平台与 Bot 标识。多个真实 Bot 按账号独立分批。",
         healthy_summary_zh="未发现平台别名或机器人标识（bot_conflict）冲突，摘要恢复窗口身份一致。",
         issue_summary_zh=issue_summary,
         issue_severity="high",
@@ -988,11 +1044,11 @@ def _scan_onebot_platform_alias_conflict(conn: sqlite3.Connection) -> tuple[dict
     return probe, raw
 
 
-def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
+def _apply_onebot_platform_alias_conflict_sync(store: Any, *, service: Any = None) -> dict[str, Any]:
     with store._lock:
         with store._transaction_sync():
             conn = store._conn
-            raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=True)
+            raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=True, service=service)
             sessions = raw["sessions"]
             if not sessions:
                 return {
@@ -1041,6 +1097,9 @@ def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
                     "UPDATE timeline SET bot_id = ?, metadata = ? WHERE id = ?",
                     bot_and_meta_params,
                 )
+
+            for repair in raw["qq_repairs"].values():
+                apply_qq_companion_repair(store, repair, now)
 
             cron_discarded = 0
             if raw["timeline_cron_discards"]:
@@ -1155,6 +1214,9 @@ def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
                 "already_healthy": False,
                 "details": {
                     "sessions_fixed": len(sessions),
+                    "qq_proactive_memories": sum(item["qq_proactive_memories"] for item in sessions),
+                    "qq_shared_experiences": sum(item["qq_shared_experiences"] for item in sessions),
+                    "qq_companion_events": sum(item["qq_companion_events"] for item in sessions),
                     "timeline_rows_updated": len(raw["timeline_row_updates"]),
                     "bot_rows_updated": len(raw["timeline_bot_updates"]),
                     "cron_rows_discarded": cron_discarded,
@@ -3098,6 +3160,8 @@ def _inspect_person_links_and_weight_freshness(conn: sqlite3.Connection) -> dict
     missing_weight_people: list[dict[str, Any]] = []
     stale_weight_people: list[dict[str, Any]] = []
     if has_weights:
+        from .scope_envelope import normalize_platform_family
+
         active_people = conn.execute(
             """
             SELECT mpl.bot_id, mpl.platform, mpl.user_id,
@@ -3116,22 +3180,42 @@ def _inspect_person_links_and_weight_freshness(conn: sqlite3.Connection) -> dict
         for pw_row in conn.execute(
             "SELECT bot_id, platform, user_id, source, correction, updated_at FROM person_weights"
         ).fetchall():
+            row_dict = dict(pw_row)
             key = (
-                clean_text(pw_row["bot_id"], 120),
-                clean_text(pw_row["platform"], 40),
-                clean_text(pw_row["user_id"], 120),
+                clean_text(row_dict.get("bot_id"), 120),
+                normalize_platform_family(clean_text(row_dict.get("platform"), 40)),
+                clean_text(row_dict.get("user_id"), 120),
             )
-            pw_map[key] = dict(pw_row)
+            prev = pw_map.get(key)
+            if prev is None:
+                pw_map[key] = row_dict
+                continue
+            prev_manual = (clean_text(prev.get("source"), 40).lower() == "user") or (int(prev.get("correction") or 0) != 0)
+            curr_manual = (clean_text(row_dict.get("source"), 40).lower() == "user") or (int(row_dict.get("correction") or 0) != 0)
+            if curr_manual and not prev_manual:
+                pw_map[key] = row_dict
+            elif curr_manual == prev_manual and clean_text(row_dict.get("updated_at"), 80) > clean_text(prev.get("updated_at"), 80):
+                pw_map[key] = row_dict
 
+        coalesced_active: dict[tuple[str, str, str], tuple[int, str]] = {}
         for row in active_people:
             key = (
                 clean_text(row["bot_id"], 120),
-                clean_text(row["platform"], 40),
+                normalize_platform_family(clean_text(row["platform"], 40)),
                 clean_text(row["user_id"], 120),
             )
             latest_occ = clean_text(row["latest_occurred_at"], 80)
             linked_cnt = int(row["linked_memories"] or 0)
+            prev_cnt, prev_occ = coalesced_active.get(key, (0, ""))
+            coalesced_active[key] = (
+                prev_cnt + linked_cnt,
+                max(prev_occ, latest_occ) if (prev_occ or latest_occ) else "",
+            )
+
+        for key, (linked_cnt, latest_occ) in coalesced_active.items():
             existing = pw_map.get(key)
+            if existing is None and key[1]:
+                existing = pw_map.get((key[0], "", key[2]))
             if existing is None:
                 missing_weight_people.append(
                     {
@@ -3576,14 +3660,15 @@ def run_health_clinic_scan_sync(store: Any, *, service: Any = None) -> dict[str,
     """Execute all read-only health clinic probes on a non-blocking read connection."""
     started = time.perf_counter()
     with store._read_conn_sync() as conn:
-        p1, _ = _scan_onebot_platform_alias_conflict(conn)
+        p1, _ = _scan_onebot_platform_alias_conflict(conn, service=service)
         p2, _ = _scan_legacy_partial_edge_index(conn)
         p3, _ = _scan_empty_text_fts_drift(store, conn)
         p4, _ = _scan_embedding_fingerprint_mismatch(conn, service=service, store=store)
         p5, _ = _scan_ghost_person_weight_rows(conn)
         p6, _ = _scan_meta_narrative_pollution(conn, service=service, store=store)
         p7, _ = _scan_person_links_and_weight_freshness(conn)
-    probes = [p1, p2, p3, p4, p5, p6, p7]
+        p8, _ = scan_legacy_tool_availability_claims(conn, service=service, store=store)
+    probes = [p1, p2, p3, p4, p5, p6, p7, p8]
     duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
     issue_count = sum(1 for item in probes if not item["healthy"])
     healthy_count = len(probes) - issue_count
@@ -3615,7 +3700,7 @@ def preview_health_clinic_fix_sync(
     )
     with store._read_conn_sync() as conn:
         if normalized == PROBE_ONEBOT_ALIAS_CONFLICT:
-            probe, raw = _scan_onebot_platform_alias_conflict(conn)
+            probe, raw = _scan_onebot_platform_alias_conflict(conn, service=service)
             sessions = raw["sessions"]
             affected_items = [
                 {
@@ -3641,7 +3726,15 @@ def preview_health_clinic_fix_sync(
             n_cron = int(raw.get("timeline_cron_discard_count", 0))
             n_splits = int(raw.get("multi_bot_split_count", 0))
             n_batches = int(raw.get("batch_update_count", 0))
+            n_proactive = sum(item["qq_proactive_memories"] for item in sessions)
+            n_shared = sum(item["qq_shared_experiences"] for item in sessions)
+            n_events = sum(item["qq_companion_events"] for item in sessions)
             planned: list[str] = []
+            if n_proactive or n_shared:
+                planned.append(
+                    f"按同一 QQ 私聊的聊天归属修复 {n_proactive} 条主动消息、"
+                    f"{n_shared} 条共同经历和 {n_events} 条关联时间线，保留原始陪伴 Bot 标识。"
+                )
             if n_rows:
                 planned.append(
                     f"将 {len(sessions)} 个冲突会话中的 {n_rows} 条时间线 metadata.platform 按各会话 UMO 主平台规范统一。"
@@ -3668,6 +3761,9 @@ def preview_health_clinic_fix_sync(
                 planned.append("保留所有原始聊天内容与其他元数据字段不变。")
             counts = {
                 "sessions": len(sessions),
+                "qq_proactive_memories": n_proactive,
+                "qq_shared_experiences": n_shared,
+                "qq_companion_events": n_events,
                 "timeline_rows": n_rows,
                 "bot_rows": n_bot_rows,
                 "cron_discards": n_cron,
@@ -3868,6 +3964,10 @@ def preview_health_clinic_fix_sync(
                 "scanned_memories": int(raw.get("scanned_count") or 0),
                 "prototype_ready": bool(raw.get("prototype_ready")),
             }
+        elif normalized == PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM:
+            probe, affected_items, planned, counts = build_legacy_tool_claim_preview_fields(
+                conn, service=service, store=store
+            )
         else:  # PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS
             probe, raw = _scan_person_links_and_weight_freshness(conn)
             affected_items = []
@@ -4037,6 +4137,7 @@ def _invalidate_caches_after_repair(store: Any, service: Any, probe_id: str) -> 
         PROBE_EMBEDDING_FINGERPRINT_MISMATCH,
         PROBE_EMPTY_TEXT_FTS_DRIFT,
         PROBE_META_NARRATIVE_POLLUTION,
+        PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM,
     }:
         with store._lock:
             cache = getattr(store, "_embedding_candidate_cache", None)
@@ -4080,7 +4181,7 @@ def _invalidate_caches_after_repair(store: Any, service: Any, probe_id: str) -> 
 
 def _apply_probe_repair_sync(store: Any, probe_id: str, service: Any = None) -> dict[str, Any]:
     if probe_id == PROBE_ONEBOT_ALIAS_CONFLICT:
-        return _apply_onebot_platform_alias_conflict_sync(store)
+        return _apply_onebot_platform_alias_conflict_sync(store, service=service)
     if probe_id == PROBE_LEGACY_PARTIAL_EDGE_INDEX:
         return _apply_legacy_partial_edge_index_sync(store)
     if probe_id == PROBE_EMPTY_TEXT_FTS_DRIFT:
@@ -4093,6 +4194,8 @@ def _apply_probe_repair_sync(store: Any, probe_id: str, service: Any = None) -> 
         return _apply_meta_narrative_pollution_sync(store, service=service)
     if probe_id == PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS:
         return _apply_person_links_and_weight_freshness_sync(store)
+    if probe_id == PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM:
+        return apply_legacy_tool_availability_claims_sync(store, service=service)
     raise ValueError(f"未知的诊断项：{probe_id}")
 
 
@@ -4143,6 +4246,13 @@ async def run_health_clinic_scan(
             )
         except Exception:
             logger.debug("[MemoryCompanion] 元叙事原型向量预热跳过（回退快速扫描）", exc_info=True)
+        try:
+            await asyncio.wait_for(
+                warm_tool_availability_prototype(store, service=service),
+                timeout=5.0,
+            )
+        except Exception:
+            logger.debug("[MemoryCompanion] 旧工具故障原型向量预热跳过（回退快速扫描）", exc_info=True)
     return await _run_store_op(store, run_health_clinic_scan_sync, store, service=service)
 
 
@@ -4289,9 +4399,12 @@ async def apply_health_clinic_fix(
 
 
 __all__ = [
+    "DAILY_LIFE_PROTOTYPE_ANCHORS",
     "DEFAULT_META_OOC_MIN_DELTA",
     "DEFAULT_META_OOC_MIN_SIMILARITY",
     "DEFAULT_META_OOC_NO_EVIDENCE_SIMILARITY",
+    "DEFAULT_TOOL_CLAIM_MIN_MARGIN",
+    "DEFAULT_TOOL_CLAIM_MIN_SIMILARITY",
     "DIEGETIC_PROTOTYPE_ANCHORS",
     "EMBEDDING_REBUILD_HINT_KEY",
     "HEALTH_CLINIC_PROBES",
@@ -4305,15 +4418,22 @@ __all__ = [
     "PROBE_EMPTY_TEXT_FTS_DRIFT",
     "PROBE_GHOST_PERSON_WEIGHT_ROWS",
     "PROBE_LEGACY_PARTIAL_EDGE_INDEX",
+    "PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM",
     "PROBE_META_NARRATIVE_POLLUTION",
     "PROBE_ONEBOT_ALIAS_CONFLICT",
     "PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS",
+    "TOOL_AVAILABILITY_PROTOTYPE_METADATA_KEY",
+    "TOOL_FAILURE_PROTOTYPE_ANCHORS",
     "apply_health_clinic_fix",
+    "apply_legacy_tool_availability_claims_sync",
+    "inspect_legacy_tool_availability_claims",
     "prepare_meta_narrative_probe_vectors",
     "preview_health_clinic_fix",
     "preview_health_clinic_fix_sync",
     "run_health_clinic_scan",
     "run_health_clinic_scan_sync",
     "save_meta_ooc_prototype_sync",
+    "save_tool_availability_prototype_sync",
     "warm_meta_ooc_prototype",
+    "warm_tool_availability_prototype",
 ]

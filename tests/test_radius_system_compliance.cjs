@@ -471,11 +471,11 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.ok(comfy.railKbd < comfy.railSearch, "kbd must be strictly concentric inside search button");
     assert.equal(comfy.themeTrack, 999, "internal switch track stays pill");
 
-    // All 4 major modals unified at 20px, light confirm & toast at 12px
+    // All 4 major modals unified at 20px, inline confirm dialog at 16px, toast at 12px
     for (const m of ["searchDialog", "aclModal", "clinicModal", "biModal"]) {
       assert.equal(comfy[m], 20, `major modal ${m} must compute to 20px`);
     }
-    assert.equal(comfy.confirmDialog, 12);
+    assert.equal(comfy.confirmDialog, 16);
     assert.equal(comfy.toastEl, 12);
 
     // Exact Apple HIG concentric pairs (R_inner == max(4, R_outer - pad) & strict monotonicity)
@@ -483,9 +483,9 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.equal(comfy.batchBar - comfy.batchBarPad, comfy.batchSummary, "batch-bar(20) - pad(12) == summary(8)");
     assert.equal(comfy.batchBar - comfy.batchBarPad, comfy.batchTune, "batch-bar(20) - pad(12) == tune-panel(8)");
     assert.ok(comfy.batchInput < comfy.batchTune && comfy.batchTune < comfy.batchBar, "batch nesting: 6 < 8 < 20");
-    assert.ok(comfy.structBadge < comfy.structRow && comfy.structRow < comfy.structCard, "structured status nesting: 6 < 8 < 12");
+    assert.ok(comfy.structBadge < comfy.structRow && comfy.structRow < comfy.structCard && comfy.structCard < comfy.mainCard, "structured status nesting: 4 < 6 < 8 < 16");
     assert.ok(comfy.promptEditor < comfy.promptCard && comfy.promptNote < comfy.promptCard, "prompt card nesting: 8 < 16");
-    assert.ok(comfy.studioEditor < comfy.studioSection && comfy.studioSection < comfy.studioCard, "studio nesting: 8 < 12 < 16");
+    assert.ok(comfy.studioEditor < comfy.studioSection && comfy.studioSection < comfy.studioCard, "studio nesting: 6 < 8 < 16");
     assert.ok(comfy.clinicGuard < comfy.clinicModal, "clinic modal nesting: 8 < 20");
     assert.ok(comfy.biMockSquare < comfy.biPreviewCard && comfy.biPreviewCard < comfy.biModal, "brand-icon studio nesting: 8 < 12 < 20");
     assert.equal(comfy.aclTabs - comfy.aclTab, 4, "acl-tabs(12) - acl-tab(8) == 4px padding exact concentricity");
@@ -506,7 +506,7 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.equal(compact.innerRow, 6);
     assert.equal(compact.scopeIcon, 4);
     assert.ok(compact.scopeIcon < compact.innerRow && compact.innerRow < compact.mainCard, "compact mode must preserve scopeIcon(4) < row(6) < card(12)");
-    assert.ok(compact.structBadge < compact.structRow && compact.structRow < compact.structCard, "compact structured status: 4 < 6 < 10");
+    assert.ok(compact.structBadge <= compact.structRow && compact.structRow < compact.structCard && compact.structCard < compact.mainCard, "compact structured status: 4 <= 4 < 6 < 12");
     assert.ok(compact.studioEditor < compact.studioSection && compact.studioSection < compact.studioCard, "compact studio nesting: 6 < 10 < 12");
     assert.ok(compact.biMockSquare < compact.biPreviewCard && compact.biPreviewCard < compact.biModal, "compact brand-icon nesting: 6 < 10 < 16");
     assert.equal(compact.aclTabs - compact.aclTab, 4, "compact acl-tabs(10) - acl-tab(6) == 4px");
@@ -554,7 +554,8 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.equal(pComfy.pDialog, comfy.searchDialog, "people .cfg-search-dialog must equal console (20px)");
     assert.equal(pComfy.pToast, comfy.toastEl, "people .toast must equal console (12px)");
     assert.equal(pComfy.pSearch, comfy.railSearch, "people search button must equal console (8px)");
-    assert.equal(pComfy.pKbd, comfy.railKbd, "people <kbd> must equal console (6px)");
+    assert.equal(pComfy.pKbd, 4, "people <kbd> inside 8px search trigger must step down to micro-concentric 4px");
+    assert.ok(pComfy.pKbd < pComfy.pSearch, "people <kbd> must be strictly concentric inside search trigger");
     assert.ok(pComfy.pChip < pComfy.pAvatar && pComfy.pAvatar < pComfy.pCard, "people concentricity: chip(6) < avatar(8) < card(16)");
 
     await page.evaluate(() => {

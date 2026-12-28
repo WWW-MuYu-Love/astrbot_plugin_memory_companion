@@ -207,6 +207,16 @@ def _build_summarizer_schema_cached(
         }
     )
 
+    topic_segment_item = _strict_object(
+        {
+            "topic": _str_field(),
+            "event_ids": _str_array(),
+            "summary": _str_field(),
+            "canonical_summary": _str_field(),
+            "topics": _str_array(),
+        }
+    )
+
     properties: dict[str, Any] = {
         "assertions": _arr_field(assertion_item),
         "outcome": _str_field(enum=["memory", "no_memory"]),
@@ -254,26 +264,31 @@ def _build_summarizer_schema_cached(
             )
         )
 
-    if has_injected_memories:
-        properties["memory_feedback"] = _arr_field(
-            _strict_object(
-                {
-                    "memory_id": _str_field(),
-                    "reaction": _str_field(
-                        enum=["corrected", "denied", "awkward", "touched", "accepted"]
-                    ),
-                    "refs": _str_array(),
-                }
-            )
+    # Always include memory_feedback in the unified schema (returns [] when no
+    # memories were injected in this batch) so L1 response_schema stays
+    # byte-identical across consecutive batches for KV prefix caching.
+    properties["memory_feedback"] = _arr_field(
+        _strict_object(
+            {
+                "memory_id": _str_field(),
+                "reaction": _str_field(
+                    enum=["corrected", "denied", "awkward", "touched", "accepted"]
+                ),
+                "refs": _str_array(),
+            }
         )
+    )
 
     properties["memory_tier"] = _str_field(enum=["normal", "important", "imprint"])
     properties["tier_reason"] = _str_field()
     properties["sensitivity"] = _str_field(enum=["internal", "private", "restricted"])
+    properties["transient_tool_failure"] = _bool_field()
+    properties["affected_tools"] = _str_array()
     properties["open_loops"] = _arr_field(open_loop_item)
     properties["resolved_open_loop_ids"] = _arr_field(resolved_open_loop_item)
     if include_weight_adjustment:
         properties["weight_adjustment"] = weight_adjustment_obj
+    properties["topic_segments"] = _arr_field(topic_segment_item)
     properties["importance"] = _num_field()
 
     return _strict_object(properties)

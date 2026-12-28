@@ -28,7 +28,7 @@ PLUGIN_MODULE = "astrbot_plugin_memory_companion.main"
 # 宿主只按 docstring 生成工具参数（star_handler.register_llm_tool），少写一个参数
 # 模型就永远传不进来，所以这里把每个工具的完整参数集合钉死。
 EXPECTED_TOOL_PARAMS = {
-    "memory_companion_recall": {"query", "top_k", "target_person", "target_scope"},
+    "memory_companion_recall": {"query", "top_k", "target_person", "target_scope", "target_group"},
     "memory_companion_query": {"operation", "parameters"},
     "memory_companion_discover_sources": {"query", "terms", "start_at", "end_at", "limit"},
     "memory_companion_sources": {
@@ -43,6 +43,7 @@ EXPECTED_TOOL_PARAMS = {
         "content", "note_type", "confidence", "importance", "durability",
         "valid_from", "valid_to", "evidence_refs", "rationale",
     },
+    "memory_companion_correct": {"mode", "instruction", "plan_token", "selected_ids"},
     "memory_companion_core_memory": {
         "action", "label", "content", "kind", "priority", "enabled",
         "valid_from", "valid_to",
@@ -50,6 +51,10 @@ EXPECTED_TOOL_PARAMS = {
     "memory_companion_person_weight": {
         "action", "weight", "label", "address", "note", "rationale",
         "user_explicitly_requested",
+    },
+    "memory_companion_people": {
+        "action", "query", "user_id", "role", "filter", "sort",
+        "limit", "offset", "fresh",
     },
     "memory_companion_note": {"action", "title", "content", "query", "limit", "memory_id"},
 }

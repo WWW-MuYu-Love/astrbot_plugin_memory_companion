@@ -532,7 +532,7 @@ class PeoplePanelAssetsTests(unittest.TestCase):
                 for target in node.targets
             ):
                 exposure = ast.literal_eval(node.value)
-        for route in ("/people", "/person", "/person/weight"):
+        for route in ("/people", "/person", "/person/weight", "/person/card-link"):
             self.assertIn(route, paths)
             self.assertIn(route, exposure)
             self.assertEqual("internal", exposure[route]["exposure"])
@@ -643,7 +643,7 @@ class PeoplePanelAssetsTests(unittest.TestCase):
             "--surface: #ffffff",
             "--text: #101319",
             "--accent: #6a58e8",
-            "--danger: #dc2626",
+            "--danger: #b91c1c",
         ):
             self.assertIn(expected_token, light_block)
 

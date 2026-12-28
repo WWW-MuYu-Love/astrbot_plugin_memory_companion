@@ -24,14 +24,18 @@ from typing import Any
 from .forward_extractor import timeline_row_has_forward
 from .models import clean_text, json_loads
 from .recall_gate import (
+    LAYA_LANE_BACKGROUND_MEMORY_WRITE,
     _AstrBotDecisionCircuitBreaker,
     _ask_system_one_boolean_tolerant,
     _extract_boolean_probability,
+    _filter_laya_port_kwargs,
     _provider_id_of,
     _recover_float32_error_probability,
     _resolve_decision_boolean_question_cls,
     _tolerant_unit_probability,
     exclude_model_call_wait,
+    is_laya_port_breaker_open,
+    is_laya_port_ready,
     is_obvious_phatic_turn,
     is_paid_decision_provider,
     resolve_astrbot_decision_target,
@@ -49,20 +53,16 @@ _MIN_CASCADE_REMAINING_TIMEOUT_SECONDS = 0.05
 _BOT_EVENT_TYPES = frozenset({"bot_response", "proactive_message"})
 _EXPLICIT_CHATTER_SIGNAL_KINDS = frozenset({"empty", "reaction", "affection"})
 
+# lexicon-guard: allow(A_PROTOCOL, reason="OneBot/IM protocol media bracket placeholders")
 _MEDIA_PLACEHOLDER_RE = re.compile(
     r"(?:\[(?:图片|图像|照片|表情|动画表情|语音|视频|文件|卡片|小程序|音乐|位置|戳一戳|红包|"
     r"image|img|photo|sticker|emoji|face|audio|voice|video|file|record|poke)(?:[:：][^\]]{0,80})?\])",
     re.IGNORECASE,
 )
-_SUMMARY_WORTHY_CUE_RE = re.compile(
-    r"(?:记住|记一下|别忘了|不要忘|以后|约定|答应|承诺|计划|安排|日程|提醒|截止|deadline|"
-    r"喜欢|讨厌|最爱|偏爱|不吃|忌口|过敏|爱吃|爱喝|习惯|平时|经常|一直|"
-    r"生日|纪念日|名字|叫我|称呼|住在|搬家|出差|旅游|旅行|面试|考试|上班|辞职|入职|毕业|学校|公司|项目|"
-    r"生病|感冒|发烧|住院|医院|难过|崩溃|焦虑|抑郁|失眠|委屈|吵架|道歉|和好|分手|表白|结婚|"
-    r"例行检查|日常检查|晚间检查|密码|账号|地址|手机号|邮箱|猫|狗|宠物|"
-    r"20\d{2}[-/年]\d{1,2}|\d{1,2}月\d{1,2}[日号]|(?:明天|后天|下周|下个月|周末|昨晚|昨天|前天|上周)|"
-    r"\d{1,2}点(?:\d{1,2}分)?|\d+(?:块钱|元|万|岁|公斤|斤|公里))",
-    re.IGNORECASE,
+# Pure structural numeric/date/time anchor (zero Chinese semantic keyword enumeration).
+# lexicon-guard: allow(A_CALENDAR, reason="Numeric ISO/date/clock/quantity anchor")
+_STRUCTURAL_FACT_ANCHOR_RE = re.compile(
+    r"(?:20\d{2}[-/年]\d{1,2}|\d{1,2}月\d{1,2}[日号]|\d{1,2}:\d{2}|\d{1,2}点\d{0,2}分?|\d+(?:\.\d+)?)",
 )
 
 _SUMMARY_QUESTION_NAME = "batch_memory_worthy"
@@ -190,13 +190,13 @@ def assess_summary_batch_worthiness(rows: Sequence[Mapping[str, Any]]) -> Summar
         stripped, compact = _strip_media_and_compact(clean_text(row.get("content"), 1200))
         compact_len = len(compact)
         signal = analyze_turn_signal(stripped)
-        row_has_cue = bool(compact and _SUMMARY_WORTHY_CUE_RE.search(compact))
+        row_has_cue = bool(compact and _STRUCTURAL_FACT_ANCHOR_RE.search(compact))
         if not row_has_cue and signal.emotional_tone in {"vulnerable", "distressed", "nostalgic", "serious"}:
             if not signal.low_information and compact_len >= 6:
                 row_has_cue = True
         if row_has_cue:
             has_fact_cue = True
-            fact_cue_reason = fact_cue_reason or "explicit_memory_or_fact_cue"
+            fact_cue_reason = fact_cue_reason or "structural_date_or_quantity_anchor"
 
         if not row_has_cue and _is_explicit_pure_chatter(stripped, compact, signal):
             continue
@@ -264,6 +264,8 @@ def _invoke_port_ask_boolean_safe(
     instructions: str,
     state_text: str,
     timeout_seconds: float,
+    lane: str | None = LAYA_LANE_BACKGROUND_MEMORY_WRITE,
+    mutate_breaker: bool | None = None,
 ) -> Any:
     ask_fn = getattr(port, "ask_boolean", None)
     if not callable(ask_fn):
@@ -274,12 +276,12 @@ def _invoke_port_ask_boolean_safe(
         "true_criteria": _SUMMARY_TRUE_CRITERIA,
         "false_criteria": _SUMMARY_FALSE_CRITERIA,
     }
-    try:
-        params = inspect.signature(ask_fn).parameters
-        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        kwargs = optional_kwargs if accepts_var_kw else {k: v for k, v in optional_kwargs.items() if k in params}
-    except (TypeError, ValueError):
-        kwargs = optional_kwargs
+    kwargs = _filter_laya_port_kwargs(
+        ask_fn,
+        optional_kwargs,
+        lane=lane,
+        mutate_breaker=mutate_breaker,
+    )
     return ask_fn(question_name, instructions, state_text, **kwargs)
 
 
@@ -292,15 +294,8 @@ class SummaryWorthinessGate:
         )
 
     @staticmethod
-    def _port_breaker_is_open(port: Any) -> bool:
-        breaker_fn = getattr(port, "breaker_state", None)
-        if not callable(breaker_fn):
-            return False
-        try:
-            state = breaker_fn()
-        except Exception:
-            return False
-        return isinstance(state, Mapping) and str(state.get("state") or "").strip().lower() == "open"
+    def _port_breaker_is_open(port: Any, *, lane: str | None = LAYA_LANE_BACKGROUND_MEMORY_WRITE) -> bool:
+        return is_laya_port_breaker_open(port, lane=lane)
 
     @staticmethod
     def _fallback(reason: str, elapsed_ms_fn: Any, *, provider_id: str = "", backend_mode: str = "") -> SummaryWorthinessDecision:
@@ -317,7 +312,7 @@ class SummaryWorthinessGate:
         session_label: str = "",
         config: Any = None,
         mode: str = "",
-        timeout_seconds: float = DEFAULT_SUMMARY_WORTHINESS_TIMEOUT_SECONDS,
+        timeout_seconds: float | None = None,
         threshold: float = DEFAULT_SUMMARY_WORTHINESS_THRESHOLD,
     ) -> SummaryWorthinessDecision:
         """Evaluate a ``borderline`` summary batch via shared Laya port or AstrBot Decision."""
@@ -330,7 +325,15 @@ class SummaryWorthinessGate:
         if not compact_transcript:
             return SummaryWorthinessDecision(allow=False, source="rules_only", reason="empty_transcript")
 
-        timeout = max(0.2, float(timeout_seconds or DEFAULT_SUMMARY_WORTHINESS_TIMEOUT_SECONDS))
+        if timeout_seconds is not None:
+            resolved_timeout = float(timeout_seconds)
+        elif config is not None:
+            from .write_gates import resolve_write_gate_async_timeout_seconds
+
+            resolved_timeout = float(resolve_write_gate_async_timeout_seconds(config))
+        else:
+            resolved_timeout = DEFAULT_SUMMARY_WORTHINESS_TIMEOUT_SECONDS
+        timeout = max(0.2, resolved_timeout)
         started = time.perf_counter()
         state_dict = {"session": clean_text(session_label, 80), "transcript": compact_transcript}
         state_json = json.dumps(state_dict, ensure_ascii=False)
@@ -352,22 +355,30 @@ class SummaryWorthinessGate:
         port = resolve_laya_decision_port(context=context)
         if port is None:
             return None
-        if self._port_breaker_is_open(port):
+        if self._port_breaker_is_open(port, lane=LAYA_LANE_BACKGROUND_MEMORY_WRITE):
             return self._fallback("laya_circuit_open", elapsed_ms_fn)
         is_ready_fn = getattr(port, "is_ready", None)
         if callable(is_ready_fn):
             try:
-                ready = bool(is_ready_fn())
+                ready = is_laya_port_ready(port, lane=LAYA_LANE_BACKGROUND_MEMORY_WRITE)
             except Exception as exc:
                 return self._fallback(f"laya_port_ready_error:{type(exc).__name__}", elapsed_ms_fn)
             if not ready:
-                return self._fallback("laya_circuit_open", elapsed_ms_fn) if self._port_breaker_is_open(port) else None
+                return (
+                    self._fallback("laya_circuit_open", elapsed_ms_fn)
+                    if self._port_breaker_is_open(port, lane=LAYA_LANE_BACKGROUND_MEMORY_WRITE)
+                    else None
+                )
 
-        inner_timeout, outer_timeout = max(0.2, round(timeout - 0.15, 3)), round(timeout + 0.05, 3)
+        inner_timeout, outer_timeout = max(0.2, round(timeout - 0.15, 3)), round(max(0.2, round(timeout - 0.15, 3)) + 0.35, 3)
         try:
             call_res = _invoke_port_ask_boolean_safe(
-                port, question_name=_SUMMARY_QUESTION_NAME, instructions=_SUMMARY_PORT_INSTRUCTIONS,
-                state_text=state_json, timeout_seconds=inner_timeout,
+                port,
+                question_name=_SUMMARY_QUESTION_NAME,
+                instructions=_SUMMARY_PORT_INSTRUCTIONS,
+                state_text=state_json,
+                timeout_seconds=inner_timeout,
+                lane=LAYA_LANE_BACKGROUND_MEMORY_WRITE,
             )
             if inspect.isawaitable(call_res):
                 async with exclude_model_call_wait():

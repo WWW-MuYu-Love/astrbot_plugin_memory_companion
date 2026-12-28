@@ -201,6 +201,8 @@ class SessionContext:
     companion_expression_topic_initiative: str = ""
     subject_person_id: str = ""
     identity_assurance: str = ""
+    group_card: str = ""
+    platform_nickname: str = ""
 
     @property
     def current_target_id(self) -> str:
@@ -243,7 +245,7 @@ class MemoryRecord:
     valid_to: str = ""
     salience: float = 0.3
     durability: str = "normal"
-    sensitivity: str = "private"
+    sensitivity: str = ""
     reinforcement_score: float = 0.0
     injection_count: int = 0
     last_injected_at: str = ""
@@ -263,6 +265,20 @@ class MemoryRecord:
     supersedes_id: str = ""
     subject_person_id: str = ""
     identity_assurance: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.sensitivity:
+            meta_sens = (
+                self.metadata.get("sensitivity")
+                if isinstance(self.metadata, dict)
+                else ""
+            )
+            if meta_sens:
+                self.sensitivity = str(meta_sens)
+            elif self.visibility in {"group_public", "shareable"}:
+                self.sensitivity = "internal"
+            else:
+                self.sensitivity = "private"
 
     def ensure_defaults(self) -> "MemoryRecord":
         now = utc_now()
@@ -313,7 +329,7 @@ class MemoryRecord:
                 durability_source = durability_for_memory_type(self.memory_type, durability_source)
         self.durability = normalize_durability(durability_source)
         sensitivity_source = self.sensitivity
-        if sensitivity_source == "private" and metadata.get("sensitivity"):
+        if sensitivity_source in {"", "private", "internal"} and metadata.get("sensitivity"):
             sensitivity_source = metadata.get("sensitivity")
         self.sensitivity = normalize_sensitivity(sensitivity_source)
         reinforcement_source: Any = self.reinforcement_score
@@ -638,40 +654,19 @@ class SearchResult:
     score_breakdown: dict[str, Any] | None = None
 
 
-def memory_embedding_text(record: MemoryRecord, *, max_chars: int = 1200) -> str:
-    """Build the canonical text used for both embedding writes and retrieval validation."""
+from .topic_segmentation import (
+    is_matching_embedding_hash,
+    memory_embedding_text_hash_v1,
+    memory_embedding_text_hash_v2,
+    memory_embedding_text_v1,
+    memory_embedding_text_v2,
+)
 
-    metadata = record.metadata if isinstance(record.metadata, dict) else {}
-    parts = [
-        f"类型: {record.memory_type}",
-        f"范围: {record.scope}/{record.visibility}",
-        f"标签: {' '.join(record.tags or [])}",
-        f"内容: {record.content}",
-    ]
-    for key in (
-        "canonical_summary",
-        "persona_summary",
-        "key_facts",
-        "routine_check_notes",
-        "topics",
-    ):
-        value = metadata.get(key)
-        if isinstance(value, list):
-            value = " ".join(str(item) for item in value if item)
-        value_text = clean_text(value, 1000)
-        if value_text:
-            parts.append(f"{key}: {value_text}")
-    if record.evidence:
-        parts.append(f"证据: {record.evidence}")
-    try:
-        limit = max(200, int(max_chars or 1200))
-    except (TypeError, ValueError):
-        limit = 1200
-    return clean_text("\n".join(parts), limit)
+
+def memory_embedding_text(record: MemoryRecord, *, max_chars: int = 1200) -> str:
+    """Build the Dual-Key v2 denoised text used for embedding writes and retrieval validation."""
+    return memory_embedding_text_v2(record, max_chars=max_chars)
 
 
 def memory_embedding_text_hash(record: MemoryRecord, *, max_chars: int = 1200) -> str:
-    text = memory_embedding_text(record, max_chars=max_chars)
-    if not text:
-        return ""
-    return hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()
+    return memory_embedding_text_hash_v2(record, max_chars=max_chars)

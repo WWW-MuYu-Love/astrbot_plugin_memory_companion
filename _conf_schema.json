@@ -134,6 +134,58 @@
           "仅本地规则：纯本地零网络调用（rules_only）"
         ],
         "default": "auto_jev"
+      },
+      "write_gate_async_timeout_seconds": {
+        "description": "后台摘要质量检查等待上限（秒）",
+        "hint": "后台检查记忆摘要有没有「出戏」或串味时的最长等待时间。通常 0.5–1.5 秒就能完成，默认 4.5 秒既稳妥又完全不会卡住前台聊天。",
+        "type": "float",
+        "default": 4.5,
+        "min": 1.0,
+        "max": 15.0,
+        "slider": {
+          "min": 1.0,
+          "max": 15.0,
+          "step": 0.5
+        },
+        "search_aliases": [
+          "capture.write_gate_async_timeout_seconds",
+          "write_gate_async_timeout_seconds",
+          "后台摘要质量检查等待上限",
+          "摘要校验超时",
+          "防出戏超时",
+          "记忆异步摘要写门控超时",
+          "后台摘要门控超时",
+          "摘要门控超时",
+          "写入门控超时",
+          "异步摘要写门控超时",
+          "summary_narrative_frame",
+          "防出戏校验"
+        ]
+      },
+      "hybrid_demote_regex_to_candidate": {
+        "description": "混合模式下正则命中降级为候选",
+        "hint": "仅在 hybrid 捕获模式下生效：开启后将规则提取的画像条目降级为候选再交语义显著性复核，减少口语误捕直接写入正式画像。",
+        "type": "bool",
+        "default": true
+      },
+      "source_capture_enabled": {
+        "description": "启用原始对话源片段捕获",
+        "hint": "开启后保留近期原始对话源片段用于精确回溯与证据查证；可由运行时面板动态覆盖，默认开启。",
+        "type": "bool",
+        "default": true
+      },
+      "source_retention_days": {
+        "description": "原始对话源片段保留天数",
+        "hint": "原始对话源片段自动清理前的保留天数；填 0 表示不按天自动清理，默认 7 天。",
+        "type": "int",
+        "default": 7,
+        "min": 0,
+        "max": 365,
+        "slider": {
+          "min": 0,
+          "max": 365,
+          "step": 1
+        }
       }
     }
   },
@@ -492,6 +544,75 @@
           "step": 1
         }
       },
+      "thinking_mode": {
+        "description": "总结思考强度",
+        "hint": "控制阶段性记忆总结与校验修复的推理思考档位。默认 inherit（跟随模型提供商设置），不会改动你在 AstrBot 模型提供商页配置的思考参数；显式选择 smart/off/minimal/low/medium/high 时将对总结与校验修复统一生效。",
+        "type": "string",
+        "default": "inherit",
+        "options": [
+          "inherit",
+          "smart",
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ],
+        "labels": [
+          "跟随模型提供商设置（inherit · 默认）",
+          "智能省流（smart · 复用未手配主模型时降为 low）",
+          "关闭思考（off · 最低延迟）",
+          "极简思考（minimal · 极低思考开销）",
+          "低档思考（low · 兼顾质量与省流）",
+          "中档思考（medium · 较深推理）",
+          "高档思考（high · 深度推理）"
+        ]
+      },
+      "group_coalesce_quiet_seconds": {
+        "description": "活跃群静默合批等待（秒）",
+        "hint": "活跃群聊达到按条数触发门槛但未满单次事件上限时，若仍在持续聊天则等待静默该秒数再合批总结，避免几分钟内高频碎裂调用且不丢消息；0 表示关闭。",
+        "type": "int",
+        "default": 180,
+        "min": 0,
+        "max": 1800,
+        "slider": {
+          "min": 0,
+          "max": 1800,
+          "step": 10
+        }
+      },
+      "group_coalesce_max_wait_seconds": {
+        "description": "活跃群合批最长等待（秒）",
+        "hint": "活跃群动态合批时，自最早未总结消息起超过该秒数后强制触发总结，确保消息及时沉淀。",
+        "type": "int",
+        "default": 600,
+        "min": 60,
+        "max": 3600,
+        "slider": {
+          "min": 60,
+          "max": 3600,
+          "step": 30
+        }
+      },
+      "private_coalesce_quiet_seconds": {
+        "description": "私聊连发静默合批等待（秒）",
+        "hint": "私聊连续发送多条短气泡达到触发门槛且未满单次事件上限时，若仍在持续发言则等待静默该秒数再合批总结，避免把同一段思路拆成碎块；0 表示关闭（保持原即时触发行为）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 1800,
+        "slider": {
+          "min": 0,
+          "max": 1800,
+          "step": 10
+        }
+      },
+      "topic_segmentation_enabled": {
+        "description": "启用总结主题分段",
+        "hint": "开启后，当单次总结窗口确实包含多个彼此独立的主题或群聊穿插讨论线程时，在同一次总结调用中顺带拆分为主题更纯粹的记忆段（每段单独建向量索引），单一话题仍保持单条总结不拆分，零额外模型调用。",
+        "type": "bool",
+        "default": true
+      },
       "max_input_chars": {
         "description": "总结输入字数",
         "hint": "单次总结最多发送给模型的时间线消息字符数。",
@@ -590,9 +711,9 @@
       },
       "max_retries": {
         "description": "每批自动调用上限",
-        "hint": "同一批次自动调用模型的总次数上限（含首次、备用模型及预算内纠正）。达到后隔离该批，后续消息继续；次数持久化，重启不重置。默认 5。",
+        "hint": "同一批次自动调用模型的总次数上限（含首次、备用模型及预算内纠正）。达到后隔离该批，后续消息继续；次数持久化，重启不重置。默认 3。",
         "type": "int",
-        "default": 5,
+        "default": 3,
         "min": 1,
         "max": 20,
         "slider": {
@@ -648,22 +769,22 @@
       },
       "auto_drain_interval_minutes": {
         "description": "自动消化间隔分钟",
-        "hint": "两轮自动消化之间等待的分钟数。间隔越短消化越快，模型调用也越频繁。",
+        "hint": "两轮自动消化之间等待的分钟数。间隔越短消化越快，模型调用也越频繁；默认 10 分钟。",
         "type": "int",
-        "default": 2,
+        "default": 10,
         "min": 0,
-        "max": 10,
+        "max": 60,
         "slider": {
           "min": 0,
-          "max": 10,
+          "max": 60,
           "step": 1
         }
       },
       "auto_drain_sessions_per_round": {
         "description": "每轮消化会话数",
-        "hint": "每轮最多挑几个积压会话做总结。配合间隔控制后台模型调用速度。",
+        "hint": "每轮最多挑几个积压会话做总结。配合间隔控制后台模型调用速度；默认 5。",
         "type": "int",
-        "default": 20,
+        "default": 5,
         "min": 0,
         "max": 100,
         "slider": {
@@ -726,14 +847,27 @@
       },
       "quarantine_auto_retry_limit": {
         "description": "每次自动重排上限",
-        "hint": "每轮维护最多自动重排多少个隔离批次，避免一次性把大量旧批次推回队列。面板手动释放不受此限制。",
+        "hint": "每轮维护最多自动重排多少个隔离批次，避免一次性把大量旧批次推回队列。面板手动释放不受此限制；默认 10。",
         "type": "int",
-        "default": 50,
+        "default": 10,
         "min": 1,
         "max": 200,
         "slider": {
           "min": 1,
           "max": 200,
+          "step": 1
+        }
+      },
+      "quarantine_max_auto_requeues": {
+        "description": "隔离批次最大自动重排轮次",
+        "hint": "同一隔离批次最多允许维护任务自动重新排队的轮次；超过后保持隔离状态等待人工在面板处理，防止异常批次每周期反复消耗额度。面板手动释放不受限制，默认 2。",
+        "type": "int",
+        "default": 2,
+        "min": 1,
+        "max": 20,
+        "slider": {
+          "min": 1,
+          "max": 20,
           "step": 1
         }
       },
@@ -754,6 +888,109 @@
           "min": 0,
           "max": 1000,
           "step": 10
+        }
+      },
+      "worthiness_gate_enabled": {
+        "description": "启用总结前价值门控",
+        "hint": "开启后，批量长期记忆总结前先经轻量价值门控筛选，跳过纯表情与无营养寒暄批次，节省总结模型 Token；默认开启。",
+        "type": "bool",
+        "default": true
+      },
+      "enable_style_repair": {
+        "description": "启用总结文风自动修复",
+        "hint": "当总结草稿触发文风告警（如人称错乱、机械腔）时，是否额外调用一次模型润色重写；默认关闭以节省 Token。",
+        "type": "bool",
+        "default": false
+      },
+      "auto_drain_startup_delay_seconds": {
+        "description": "启动后自动清理积压总结延迟（秒）",
+        "hint": "插件启动后等待多少秒再开始排空待总结队列，避开开机初始化高峰；默认 120 秒（最低 10 秒）。",
+        "type": "int",
+        "default": 120,
+        "min": 10,
+        "max": 3600,
+        "slider": {
+          "min": 10,
+          "max": 3600,
+          "step": 10
+        }
+      },
+      "max_total_attempts_per_run": {
+        "description": "单轮总结最大总尝试次数",
+        "hint": "单次总结调度允许调用模型的总次数上限（含备用模型切换与校验纠错），防止异常重试消耗额度；填 0 表示自动推导为 min(max(4, 每批自动调用上限), 6)，并非无限重试。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 50,
+        "slider": {
+          "min": 0,
+          "max": 50,
+          "step": 1
+        }
+      },
+      "run_total_budget_seconds": {
+        "description": "单轮总结总时间预算（秒）",
+        "hint": "单次总结调度的最大总耗时上限，超时即停止重试留待下轮；填 0 表示按单次超时自动推导为 min(600, max(30, 总结模型超时秒数)) 秒，并非无限时长。",
+        "type": "float",
+        "default": 0.0,
+        "min": 0.0,
+        "max": 1800.0,
+        "slider": {
+          "min": 0.0,
+          "max": 1800.0,
+          "step": 10.0
+        }
+      },
+      "failure_circuit_threshold": {
+        "description": "总结接口熔断阈值",
+        "hint": "同一总结模型跨会话连续出现 5xx / 429 / 超时等瞬时故障达到该次数后，自动触发全局熔断冷却（300s → 900s → 1800s，冷却后单探针恢复），阻断多会话并发惊群；HTTP 402 或余额/额度耗尽会立即冷却至少 1 小时。0 表示关闭普通瞬时熔断，默认 5。",
+        "type": "int",
+        "default": 5,
+        "min": 0,
+        "max": 50,
+        "slider": {
+          "min": 0,
+          "max": 50,
+          "step": 1
+        }
+      },
+      "max_transient_retries": {
+        "description": "单批瞬时故障重试上限",
+        "hint": "同一总结批次跨退避周期累计遇到 5xx / 429 / 超时等瞬时故障的最高重试次数；达到上限后停止退还自动调用计数，转入隔离区（标记 transient_exhausted）等待人工复核，默认 12。",
+        "type": "int",
+        "default": 12,
+        "min": 1,
+        "max": 50,
+        "slider": {
+          "min": 1,
+          "max": 50,
+          "step": 1
+        }
+      },
+      "daily_max_calls": {
+        "description": "全局每日总结调用上限",
+        "hint": "所有会话每日自动总结与纠错的全局总调用次数上限；达到后自动暂停当日后台总结与排空（保留原文不丢消息，次日自动恢复），手动 /summary 不受限制。0 表示关闭，默认 0。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 5000,
+        "slider": {
+          "min": 0,
+          "max": 5000,
+          "step": 10
+        }
+      },
+      "daily_max_tokens": {
+        "description": "全局每日总结 Token 上限",
+        "hint": "所有会话每日自动总结与纠错的全局总 Token 安全上限（复用本地用量账本）；达到后自动暂停当日后台总结与排空（保留原文不丢消息，次日自动恢复），手动 /summary 不受限制。0 表示关闭，默认 0。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 50000000,
+        "slider": {
+          "min": 0,
+          "max": 50000000,
+          "step": 100000
         }
       }
     }
@@ -1017,6 +1254,80 @@
         "hint": "关闭时 review_status=pending 的记忆不进向量索引，召回时也不会因为它被跳过。默认关闭。",
         "type": "bool",
         "default": false
+      },
+      "temporal_llm_fallback_enabled": {
+        "description": "启用时间表达 LLM 兜底解析",
+        "hint": "当 Laya 与日历规则均未能解析复杂相对时间（如「上次去漫展前一周」）时，是否调用轻量 LLM 兜底提取时间范围；默认关闭。",
+        "type": "bool",
+        "default": false
+      },
+      "temporal_llm_provider_id": {
+        "description": "时间表达解析专用模型",
+        "hint": "留空则沿用当前会话模型；指定轻量 AstrBot Provider ID 可单独承担相对时间表达的兜底解析。",
+        "_special": "select_provider",
+        "type": "string",
+        "default": ""
+      },
+      "multi_turn_window_enabled": {
+        "description": "结合最近几条消息自然联想",
+        "hint": "开启后，查找记忆会自动把最近 3–5 条聊天连起来看——就算你刚只回了句「哈哈」或「嗯嗯」，前几句聊到的旧事（如「上次那家拉面」）也能自然想起来，且不增加额外模型花销。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "retrieval_advanced.multi_turn_window_enabled",
+          "multi_turn_window_enabled",
+          "结合最近几条消息自然联想",
+          "多消息窗口无感联想",
+          "多消息窗口",
+          "多轮无感联想",
+          "上下文窗口联想",
+          "前几条消息联想",
+          "最近消息联想",
+          "位置无关联想",
+          "multi_turn_window",
+          "recent_turns"
+        ]
+      },
+      "csls_hubness_enabled": {
+        "description": "防止泛泛的老记忆霸占前排",
+        "hint": "开启后，会自动压低那些「聊什么都沾点边」的万能旧记忆权重，避免几条笼统的老印象总排在最前面，把真正贴合当下细节的记忆挤掉。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "retrieval_advanced.csls_hubness_enabled",
+          "csls_hubness_enabled",
+          "防止泛泛的老记忆霸占前排",
+          "CSLS 去老记忆霸榜校正",
+          "去老记忆霸榜",
+          "老记忆霸榜",
+          "去Hubness",
+          "CSLS去偏",
+          "中心化去偏",
+          "万能记忆霸榜",
+          "hubness",
+          "csls"
+        ]
+      },
+      "fuzzy_correction_enabled": {
+        "description": "聊天中自然修改或忘掉旧记忆",
+        "hint": "开启后，你可以直接说「我其实不爱吃香菜了」或「帮我忘掉那件记错的事」；系统会先给你看修改预览，经你确认后再安全更新旧记录，并自动同步刷新人物印象与过往摘要。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "memory_tools.fuzzy_correction_enabled",
+          "fuzzy_correction_enabled",
+          "聊天中自然修改或忘掉旧记忆",
+          "自然语言模糊纠错与画像联动",
+          "模糊纠错",
+          "自然语言纠错",
+          "改记忆",
+          "记忆纠错",
+          "纠错级联",
+          "memory_companion_correct",
+          "supersede_value",
+          "rectify_error",
+          "retract_forget"
+        ]
       }
     }
   },
@@ -1281,10 +1592,10 @@
         }
       },
       "relax_keyword_min_hits": {
-        "description": "弱关键词也允许召回：查询词只命中 1 个时仍进入注入候选（默认开；关闭后要求命中 2 个以上，短句更容易注入为空）",
+        "description": "弱关键词也允许召回：查询词只命中 1 个时仍进入注入候选（默认关闭；开启后短句更容易注入，关闭时要求命中 2 个以上）",
         "hint": "默认关闭（行为与旧版一致）。开启后，语义候选的词法复核 min_hits 统一降到 1——语义相关但关键词不重叠的记忆更容易通过复核（配合调大向量合并数量效果明显），噪声由评分与注入条数兜底。",
         "type": "bool",
-        "default": true
+        "default": false
       },
       "proactive_message_score_penalty": {
         "description": "主动消息记忆降权",
@@ -1383,6 +1694,71 @@
           "max": 600.0,
           "step": 5.0
         }
+      },
+      "embedding_failure_cooldown_threshold": {
+        "description": "向量接口连续失败熔断阈值",
+        "hint": "Embedding 向量接口连续失败达到此次数后触发熔断降级，避免每条消息都卡超时；填 0 表示关闭熔断，默认 2 次。",
+        "type": "int",
+        "default": 2,
+        "min": 0,
+        "max": 20,
+        "slider": {
+          "min": 0,
+          "max": 20,
+          "step": 1
+        }
+      },
+      "embedding_failure_cooldown_seconds": {
+        "description": "向量接口熔断冷却时长（秒）",
+        "hint": "Embedding 向量接口触发熔断后暂停请求的冷却秒数，期满后自动尝试恢复；默认 30 秒。",
+        "type": "float",
+        "default": 30.0,
+        "min": 5.0,
+        "max": 600.0,
+        "slider": {
+          "min": 5.0,
+          "max": 600.0,
+          "step": 5.0
+        }
+      },
+      "short_message_embedding_cache_ttl_seconds": {
+        "description": "短消息向量缓存有效期（秒）",
+        "hint": "高频短句的进程内 L1 Embedding 向量缓存保留秒数，减少重复向量请求；填 0 关闭缓存，默认 600 秒。",
+        "type": "float",
+        "default": 600.0,
+        "min": 0.0,
+        "max": 86400.0,
+        "slider": {
+          "min": 0.0,
+          "max": 86400.0,
+          "step": 30.0
+        }
+      },
+      "materialize_candidate_limit": {
+        "description": "重要性物化候选上限",
+        "hint": "每轮检索从 SQLite 兜底物化高重要性记忆条目的上限（默认 2000，合法范围 200-5000）。万条以上大规模记忆库可适当调小以降低单轮 SQLite 物化 I/O 延迟。",
+        "type": "int",
+        "default": 2000,
+        "min": 200,
+        "max": 5000,
+        "slider": {
+          "min": 200,
+          "max": 5000,
+          "step": 100
+        }
+      },
+      "fts_candidate_limit": {
+        "description": "FTS 与关键词候选上限",
+        "hint": "每轮检索从 FTS5 全文索引及关键词回退通路提取候选的上限（默认 1200，合法范围 100-5000）。高词频宽匹配场景调小可缩短 SQLite 读取耗时。",
+        "type": "int",
+        "default": 1200,
+        "min": 100,
+        "max": 5000,
+        "slider": {
+          "min": 100,
+          "max": 5000,
+          "step": 100
+        }
       }
     }
   },
@@ -1411,14 +1787,14 @@
       },
       "dimensions": {
         "description": "向量维度",
-        "hint": "填写所选 Embedding Provider 实际返回的维度；不匹配时本批不会提交。",
+        "hint": "按所选 Embedding Provider 实际返回的维度填写（1–65536，0 表示未设置）；不匹配时本批不会提交。",
         "type": "int",
         "default": 0,
         "min": 0,
-        "max": 10,
+        "max": 65536,
         "slider": {
           "min": 0,
-          "max": 10,
+          "max": 65536,
           "step": 1
         }
       },
@@ -1790,6 +2166,19 @@
           "max": 100,
           "step": 1
         }
+      },
+      "observe_inline_timeout_seconds": {
+        "description": "消息入库内联观察超时（秒）",
+        "hint": "收到消息时同步等待观察流程完成的毫秒级预算（0–0.15 秒），超时即无缝转入后台有序队列防卡回复；默认 0.04 秒。",
+        "type": "float",
+        "default": 0.04,
+        "min": 0.0,
+        "max": 0.15,
+        "slider": {
+          "min": 0.0,
+          "max": 0.15,
+          "step": 0.01
+        }
       }
     }
   },
@@ -1889,10 +2278,11 @@
         }
       },
       "suppress_memory_on_low_information": {
-        "description": "低信息量消息（嗯/好的/表情）也允许注入少量相关记忆。默认关掉抑制：真实聊天里短句占多数，抑制会让记忆长期不出现。",
-        "hint": "开启后，弱语义输入不使用长期记忆和陪伴插件检索线索，只根据当前消息与必要的近期原始上下文回复。",
+        "description": "短句寒暄时跳过长期记忆",
+        "hint": "建议保持关闭。开启后，发「嗯嗯」「好的」「表情」等简短消息时会跳过长期记忆；真实聊天里短句占多数，关闭可让相关回忆自然浮现，不必担心失忆。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["conversation_memory.suppress_memory_on_low_information", "弱语义禁用长期召回", "短句寒暄跳过记忆", "低信息量跳过长期记忆"]
       },
       "topic_shift_guard_enabled": {
         "description": "新话题隔离保护",
@@ -1901,10 +2291,11 @@
         "default": true
       },
       "suppress_memory_on_topic_shift": {
-        "description": "话题切换时也允许注入相关记忆。默认关掉抑制：切话题不等于要失忆，检索仍会按相关度过滤。",
-        "hint": "开启后，新话题隔离触发时也会跳过长期记忆召回；用户明确说记得、之前、上次、按我喜欢的等需要记忆时不会跳过。",
+        "description": "切换新话题时跳过长期记忆",
+        "hint": "建议保持关闭。开启后，刚切到新话题时会暂时跳过长期记忆；关闭后依然会按相关度智能筛选，换话题不会突然失忆。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["conversation_memory.suppress_memory_on_topic_shift", "新话题禁用长期召回", "切换新话题跳过记忆"]
       },
       "topic_shift_guard_recent_events": {
         "description": "新话题比较事件数",
@@ -2167,6 +2558,19 @@
         "description": "整理器管理的固定槽位标签",
         "default": "",
         "hint": "可选，用逗号或换行分隔（或填 JSON 字符串数组）。配置后整理器仅维护这些白名单标签；留空时围绕已有启用的核心块标签进行维护。"
+      },
+      "session_freeze_idle_seconds": {
+        "description": "核心记忆会话冻结空闲超时（秒）",
+        "hint": "活跃会话内核心记忆前缀会被冻结以稳定 KV-Cache 命中；超过该空闲秒数未对话后再刷新核心记忆，默认 1800 秒（30 分钟）。",
+        "type": "float",
+        "default": 1800.0,
+        "min": 60.0,
+        "max": 86400.0,
+        "slider": {
+          "min": 60.0,
+          "max": 86400.0,
+          "step": 60.0
+        }
       }
     }
   },
@@ -2401,6 +2805,38 @@
         "hint": "关系插件（如 user_tag）会在请求里说明「她在这人面前是谁」。默认开：只把它记进这个人的档案，不写进记忆、不当事实讲出去；用户本人亲口说的关系更硬，不会被覆盖。",
         "type": "bool",
         "default": true
+      },
+      "group_regulars_enabled": {
+        "description": "群聊熟人锚点",
+        "hint": "默认开启。在群聊系统前缀中按日冻结一小段本群常见熟人（仅基于本群公开记忆，不含私聊关系，不破 KV-Cache 缓存）。",
+        "type": "bool",
+        "default": true
+      },
+      "group_regulars_limit": {
+        "description": "群聊熟人展示人数",
+        "hint": "群聊熟人锚点最多列出的本群常见熟人数量。默认 12。",
+        "type": "int",
+        "default": 12,
+        "min": 1,
+        "max": 25,
+        "slider": {
+          "min": 1,
+          "max": 25,
+          "step": 1
+        }
+      },
+      "group_regulars_max_chars": {
+        "description": "群聊熟人锚点字数上限",
+        "hint": "群聊熟人锚点块的总字数上限，超限自动截断以控制提示词体积。默认 480。",
+        "type": "int",
+        "default": 480,
+        "min": 120,
+        "max": 1200,
+        "slider": {
+          "min": 120,
+          "max": 1200,
+          "step": 20
+        }
       }
     }
   },
@@ -2486,6 +2922,12 @@
         "hint": "检测到陪伴插件已提供私聊状态时，隐藏重复的用户画像和阶段总结槽。",
         "type": "bool",
         "default": true
+      },
+      "linkage_search_timeout_seconds": {
+        "description": "联动外部检索超时（秒）",
+        "hint": "主动陪伴插件通过外部记忆桥接执行语义与关键词召回时的总等待上限（秒），默认 3.0；若已显式设置 memory_injection.hook_request_budget_seconds，上限受该钩子预算约束（否则最高 8.0 秒）。开启外部 Rerank 且记忆库较大时可按需调至 4.5 左右；超时仍保留核心记忆与近期记忆兜底。",
+        "type": "float",
+        "default": 3.0
       }
     }
   },
@@ -2505,6 +2947,12 @@
         "hint": "开启后，私聊里也能想起这个人在群里公开说过的事（跨群、跨会话的「同一个人」记忆）。关掉则群聊记忆只在原群里可见。默认开启；涉及他人隐私时可关闭。",
         "type": "bool",
         "default": true
+      },
+      "private_memory_association_enabled": {
+        "description": "私聊群话题联想",
+        "hint": "需同时开启「私聊可见群公共记忆」和上下文编排。仅限自己发过言或获准读取的群。匹配到群友公开讨论的相关话题时，私聊可在本人记忆之后补充一条匿名提示，省略身份与原文。",
+        "type": "bool",
+        "default": false
       },
       "enable_acl_rules": {
         "description": "启用卡片权限",
@@ -2552,6 +3000,12 @@
       "enable_person_weight_tool": {
         "description": "启用分量工具",
         "hint": "开启后模型可查看、纠正自己心里对当前这个人的分量（memory_companion_person_weight）；只影响当前发言者，不写聊天记录。",
+        "type": "bool",
+        "default": true
+      },
+      "enable_people_tool": {
+        "description": "启用群成员与熟人查询工具",
+        "hint": "开启后模型在群聊中可调用 memory_companion_people 查询本群人数、群主管理、熟人与成员信息（私聊自动隐藏，严格隔离私聊隐私）。",
         "type": "bool",
         "default": true
       },
@@ -3042,6 +3496,51 @@
         "hint": "默认只衰减用户相关记忆，Bot 自己的时间线不参与。",
         "type": "bool",
         "default": false
+      },
+      "reinforcement_heat_decay_enabled": {
+        "description": "启用召回强化热度自动衰减",
+        "hint": "开启后定期按半衰期平滑降温高频召回积累的记忆热度，避免早期老梗或旧记忆长期霸占召回前列；默认开启。",
+        "type": "bool",
+        "default": true
+      },
+      "reinforcement_heat_half_life_days": {
+        "description": "强化热度衰减半衰期（天）",
+        "hint": "记忆召回强化热度衰减到一半所需的天数，数值越小降温越快；默认 30 天。",
+        "type": "int",
+        "default": 30,
+        "min": 1,
+        "max": 365,
+        "slider": {
+          "min": 1,
+          "max": 365,
+          "step": 1
+        }
+      },
+      "reinforcement_heat_min_interval_hours": {
+        "description": "强化热度衰减最小间隔（小时）",
+        "hint": "两次执行强化热度降温维护之间的最短冷却小时数，避免频繁扫描；默认 24 小时。",
+        "type": "int",
+        "default": 24,
+        "min": 0,
+        "max": 720,
+        "slider": {
+          "min": 0,
+          "max": 720,
+          "step": 1
+        }
+      },
+      "reinforcement_heat_max_rows": {
+        "description": "单次热度衰减最大处理条数",
+        "hint": "每次定时降温维护最多扫描更新的记忆条数，防止大记忆库阻塞 SQLite；默认 5000 条。",
+        "type": "int",
+        "default": 5000,
+        "min": 100,
+        "max": 100000,
+        "slider": {
+          "min": 100,
+          "max": 100000,
+          "step": 100
+        }
       }
     }
   },
@@ -3437,6 +3936,12 @@
     "description": "跨平台身份",
     "hint": "控制同一人物在不同聊天平台或账号下的身份识别与合并策略。",
     "items": {
+      "companion_bot_aliases": {
+        "type": "string",
+        "description": "陪伴插件 Bot 标识映射",
+        "default": "{}",
+        "hint": "按平台实例精确填写 JSON，例如 {\"我的电报\":{\"bot-完整派生标识\":\"适配器的 self_id\"}}。仅用于陪伴插件新写入的事件。"
+      },
       "merge_platform_accounts": {
         "type": "bool",
         "description": "把同一人在不同平台的账号算作同一个人",
@@ -3597,8 +4102,8 @@
     "items": {
       "mode": {
         "type": "string",
-        "description": "语义召回门控模式",
-        "hint": "对 20 字以内的简短日常寒暄判断是否需要触发长期记忆重检索：auto（默认）优先零开销复用陪伴插件的 TurnIntentBundle 与共享 Laya 决策总线，未安装时自动回退到 AstrBot 决策提供商，最终安全降级到 0ms 本地规则；laya_only 仅使用共享 Laya 总线或 AstrBot 决策提供商，不可用或熔断时默认放行召回；rules_only 仅使用 0ms 本地确定性规则，不发起网络调用；off 关闭门控，所有对话按原流程检索。",
+        "description": "短寒暄智能跳检模式",
+        "hint": "发「嗯嗯」「哈哈」「晚安」等 20 字以内的简短寒暄时，自动判断是否跳过重型查旧账：智能自动（推荐）会优先复用陪伴插件的意图理解与共享快速决策服务，未安装时自动回退并降级到毫秒级本地规则；始终由语义模型判断在服务不可用时仍会安全放行召回；仅用本机快速规则不发起网络请求；关闭则每轮都完整检索。",
         "default": "auto",
         "options": [
           "auto",
@@ -3607,10 +4112,18 @@
           "off"
         ],
         "labels": [
-          "智能自动：复用决策总线并安全降级（auto · 推荐）",
-          "仅用语义决策模型（laya_only）",
-          "仅用本地快速规则（rules_only）",
-          "关闭语义召回门控（off）"
+          "智能自动（推荐）",
+          "始终由语义模型判断",
+          "仅用本机快速规则",
+          "关闭（每次都完整检索）"
+        ],
+        "search_aliases": [
+          "recall_gate.mode",
+          "语义召回门控模式",
+          "短寒暄智能跳检模式",
+          "TurnIntentBundle",
+          "laya_only",
+          "rules_only"
         ]
       },
       "timeout_seconds": {

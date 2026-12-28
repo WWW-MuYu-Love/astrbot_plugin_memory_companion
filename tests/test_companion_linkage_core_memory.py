@@ -95,8 +95,10 @@ class _FakeRegistry:
     def __init__(self, scope: dict | None) -> None:
         self.scope = scope
         self.registered: dict[str, dict] = {}
+        self.register_calls = 0
 
     def register(self, provider_id: str, **kwargs) -> str:
+        self.register_calls += 1
         self.registered[provider_id] = kwargs
         return "reg-core-bridge"
 
@@ -258,6 +260,59 @@ class CompanionLinkageCoreMemoryTests(unittest.IsolatedAsyncioTestCase):
         linkage = CompanionMemoryLinkage(plugin)
         self.assertTrue(linkage.register())
         return linkage, registry
+
+    async def test_replacement_registry_receives_provider_once(self) -> None:
+        config = ConfigView({"private_companion_bridge": {"enabled": True}})
+        service = SimpleNamespace(config=config)
+        old_registry = _FakeRegistry(None)
+        context = SimpleNamespace(**{REGISTRY_ATTRIBUTE: old_registry})
+        plugin = SimpleNamespace(context=context, service=service)
+        linkage = CompanionMemoryLinkage(plugin)
+        self.addCleanup(linkage.unregister)
+
+        self.assertTrue(linkage.register())
+        new_registry = _FakeRegistry(None)
+        setattr(context, REGISTRY_ATTRIBUTE, new_registry)
+
+        self.assertTrue(linkage.register())
+        self.assertEqual({}, old_registry.registered)
+        self.assertEqual(1, new_registry.register_calls)
+        self.assertIn(linkage.provider_id, new_registry.registered)
+        self.assertTrue(linkage.register())
+        self.assertEqual(1, new_registry.register_calls)
+
+    async def test_background_coordinator_recovers_after_registry_replacement(self) -> None:
+        config = ConfigView({"private_companion_bridge": {"enabled": True}})
+        service = SimpleNamespace(config=config)
+        old_registry = _FakeRegistry(None)
+        context = SimpleNamespace(**{REGISTRY_ATTRIBUTE: old_registry})
+        plugin = SimpleNamespace(context=context, service=service)
+        linkage = CompanionMemoryLinkage(plugin)
+        delays: asyncio.Queue[float] = asyncio.Queue()
+        release_check = asyncio.Event()
+
+        async def controlled_sleep(delay: float) -> None:
+            delays.put_nowait(delay)
+            await release_check.wait()
+            release_check.clear()
+
+        with patch(
+            "astrbot_plugin_memory_companion.core.companion_linkage.asyncio.sleep",
+            controlled_sleep,
+        ):
+            linkage.start()
+            self.assertEqual(30.0, await asyncio.wait_for(delays.get(), timeout=1.0))
+            delattr(context, REGISTRY_ATTRIBUTE)
+            release_check.set()
+            self.assertEqual(10.0, await asyncio.wait_for(delays.get(), timeout=1.0))
+            self.assertFalse(linkage.registered)
+            new_registry = _FakeRegistry(None)
+            setattr(context, REGISTRY_ATTRIBUTE, new_registry)
+            release_check.set()
+            self.assertEqual(30.0, await asyncio.wait_for(delays.get(), timeout=1.0))
+            self.assertIn(linkage.provider_id, new_registry.registered)
+            self.assertEqual(1, new_registry.register_calls)
+            await linkage.close()
 
     async def test_sessionless_private_core_memory_returned_and_strictly_isolated(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -513,7 +568,13 @@ class CompanionLinkageCoreMemoryTests(unittest.IsolatedAsyncioTestCase):
                 now = datetime.now(timezone.utc)
                 ts_newest = now.isoformat(timespec="seconds")
                 ts_older = (now - timedelta(hours=3)).isoformat(timespec="seconds")
-                expected_date = now.astimezone(local_tz()).date().isoformat()
+                expected_dates = [
+                    (now if idx < 3 else now - timedelta(hours=3))
+                    .astimezone(local_tz())
+                    .date()
+                    .isoformat()
+                    for idx in range(5)
+                ]
 
                 # 5 sessionless active blocks (newest timestamps, higher than episodic rows!)
                 # to verify they neither exceed 1 slot nor crowd out recent episodic SQL LIMIT.
@@ -586,7 +647,7 @@ class CompanionLinkageCoreMemoryTests(unittest.IsolatedAsyncioTestCase):
                 body_lines = bundle["content"].splitlines()[1:-1]
                 self.assertEqual(5, len(body_lines))
                 expected_labels = ["[routine]", "[agreement]", "[recent_focus]", "[plans]", "[habits]"]
-                for line, expected_label in zip(body_lines, expected_labels):
+                for line, expected_label, expected_date in zip(body_lines, expected_labels, expected_dates):
                     self.assertTrue(line.startswith(expected_label), line)
                     self.assertIn(f'updated="{expected_date}"', line)
 

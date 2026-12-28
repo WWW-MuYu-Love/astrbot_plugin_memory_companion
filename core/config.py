@@ -30,6 +30,18 @@ class ConfigView:
             "retrieval_advanced.vector_precision",
             "retrieval.vector_precision",
         ),
+        "retrieval.multi_turn_window_enabled": (
+            "retrieval_advanced.multi_turn_window_enabled",
+            "multi_turn_window_enabled",
+        ),
+        "retrieval.csls_hubness_enabled": (
+            "retrieval_advanced.csls_hubness_enabled",
+            "csls_hubness_enabled",
+        ),
+        "retrieval.fuzzy_correction_enabled": (
+            "memory_tools.fuzzy_correction_enabled",
+            "fuzzy_correction_enabled",
+        ),
         # conversation_memory → conversation_memory_advanced
         "conversation_memory.recent_events_for_followup": ("conversation_memory_advanced.recent_events_for_followup",),
         "conversation_memory.time_window_timeline_limit": ("conversation_memory_advanced.time_window_timeline_limit",),
@@ -112,13 +124,24 @@ class ConfigView:
             "maintenance_decay.memory_decay_llm_timeout_seconds",
         ),
         "memory_summary.structured_output_mode": ("structured_output_mode",),
+        "memory_summary.thinking_mode": ("thinking_mode",),
         "memory_capture.write_gate_engine": ("write_gate_engine",),
+        "memory_capture.write_gate_async_timeout_seconds": (
+            "capture.write_gate_async_timeout_seconds",
+            "write_gate_async_timeout_seconds",
+        ),
+        "capture.write_gate_async_timeout_seconds": (
+            "memory_capture.write_gate_async_timeout_seconds",
+            "write_gate_async_timeout_seconds",
+        ),
         # 2.6.0 新增的渐进淡出四个键：service 仍按老前缀读，靠别名接到新 schema 域，
         # 否则面板上的控件是假的（L2 同类问题）。
         "maintenance.memory_decay_gradual_enabled": ("maintenance_decay.memory_decay_gradual_enabled",),
         "maintenance.memory_decay_fade_floor_percent": ("maintenance_decay.memory_decay_fade_floor_percent",),
         "maintenance.memory_decay_fade_ratio_percent": ("maintenance_decay.memory_decay_fade_ratio_percent",),
         "maintenance.memory_decay_fade_interval_days": ("maintenance_decay.memory_decay_fade_interval_days",),
+        # privacy_guard 旧前缀归一到 visibility 单源真理开关，防止跨窗隐私配置漂移。
+        "privacy_guard.allow_group_public_in_private": ("visibility.allow_group_public_in_private",),
     }
 
     def __init__(self, raw: Any):
@@ -171,3 +194,10 @@ class ConfigView:
             return float(self.get(dotted, default))
         except Exception:
             return default
+
+    def str(self, dotted: str, default: str = "") -> str:
+        value = self.get(dotted, default)
+        if value is None:
+            return default
+        text = str(value).strip()
+        return text if text else default

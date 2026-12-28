@@ -30,7 +30,7 @@ from .core.query_session import bind_query_tool_schema, bind_query_tool_v3_schem
 from .core.service import MemoryCompanionService
 
 PLUGIN_NAME = "astrbot_plugin_memory_companion"
-PLUGIN_VERSION = "2.6.16"
+PLUGIN_VERSION = "2.7.0"
 
 _ACTIVE_BRIDGE: MemoryCompanionBridge | None = None
 
@@ -231,6 +231,8 @@ class MemoryCompanionPlugin(Star):
             disabled.append("memory_companion_remember")
         if not config.bool("memory_tools.enable_person_weight_tool", True):
             disabled.append("memory_companion_person_weight")
+        if not config.bool("memory_tools.enable_people_tool", True):
+            disabled.append("memory_companion_people")
         if not config.bool("memory_tools.enable_note_tools", True):
             disabled.append("memory_companion_note")
         if disabled:
@@ -254,6 +256,17 @@ class MemoryCompanionPlugin(Star):
                 logger.info("[MemoryCompanion] source discovery v3 binding unavailable; keeping legacy query projection")
             if not bind_source_query_v2_schema(manager, module):
                 logger.info("[MemoryCompanion] source range batch binding unavailable; keeping source query v1")
+            recall_tool = (
+                manager.get_func("memory_companion_recall")
+                if manager is not None and hasattr(manager, "get_func")
+                else None
+            )
+            if recall_tool is not None and getattr(recall_tool, "handler_module_path", None) == module:
+                setattr(
+                    recall_tool,
+                    "always_load",
+                    bool(self.service.config.bool("memory_tools.enable_recall_tool", True)),
+                )
             self._log_disabled_tools()
             self.service._ensure_lifecycle_maintenance_dispatcher()
             self.service._ensure_portrait_daily_dispatcher()
@@ -302,6 +315,24 @@ class MemoryCompanionPlugin(Star):
             if isinstance(fresh, dict) and fresh:
                 return fresh
         return dict(self.bot_personal_capabilities)
+
+    def laya_gate_status_snapshot(self) -> dict[str, Any]:
+        """只读暴露本插件的 Laya 决策门控配置与就绪摘要（无副作用、零写依赖）。"""
+        service = getattr(self, "service", None)
+        getter = getattr(service, "laya_gate_status_snapshot", None) if service is not None else None
+        if callable(getter):
+            try:
+                snap = getter()
+                if isinstance(snap, dict):
+                    return dict(snap)
+            except Exception:
+                pass
+        from .core.recall_gate import build_laya_gate_status_snapshot
+
+        return build_laya_gate_status_snapshot(
+            getattr(service, "config", None) if service is not None else getattr(self, "config", None),
+            context=getattr(self, "context", None),
+        )
 
     def _register_page_api_if_available(self) -> None:
         if not hasattr(self.context, "register_web_api"):
@@ -377,11 +408,26 @@ class MemoryCompanionPlugin(Star):
             stage = "memory_hook"
             await self.service.handle_llm_request(event, req)
 
+        # Explicit child timeout priority: outer hook ceiling must be >= every configured child model timeout.
+        cfg = getattr(self.service, "config", None)
+        child_wait_ceiling = MAX_HOOK_MODEL_CALL_WAIT_SECONDS
+        if cfg is not None:
+            try:
+                child_wait_ceiling = max(
+                    MAX_HOOK_MODEL_CALL_WAIT_SECONDS,
+                    float(cfg.int("retrieval_advanced.embedding_timeout_ms", 2000)) / 1000.0,
+                    float(cfg.int("retrieval_advanced.rerank_timeout_ms", 5000)) / 1000.0,
+                    float(cfg.float("recall_gate.timeout_seconds", 1.2)),
+                    float(cfg.float("memory_capture.write_gate_async_timeout_seconds", 4.5)),
+                )
+            except Exception:
+                child_wait_ceiling = MAX_HOOK_MODEL_CALL_WAIT_SECONDS
+
         try:
             await await_with_memory_hook_budget(
                 initialize_and_handle_request(),
                 budget,
-                max_model_call_wait_seconds=MAX_HOOK_MODEL_CALL_WAIT_SECONDS,
+                max_model_call_wait_seconds=child_wait_ceiling,
             )
         except asyncio.TimeoutError:
             self._log_hook_budget_timeout(
@@ -550,13 +596,14 @@ class MemoryCompanionPlugin(Star):
 
     @filter.llm_tool(name="memory_companion_recall")
     async def memory_companion_recall_tool(self, event: AstrMessageEvent, **kwargs: Any) -> str:
-        """按主题回忆当前会话可见记忆。群聊中的 acl_allowed 私聊候选仅用于回答发言者明确问及的本人事实。
+        """按主题回忆当前会话可见记忆。单次传入 target_person 即自动覆盖 UID、昵称与历史别名，勿用不同写法重复并发调用；核查新主题请直接重新调用本工具，勿翻读旧轮次压缩句柄。群聊 acl_allowed 私聊候选仅用于发言者明确问及的本人事实。
 
         Args:
             query(string): 关键词或自然语言问题。
             top_k(number): 返回条数，默认 5，最多 10。
             target_person(string): 可选人物昵称、别名或用户 ID，在当前授权范围内匹配。
             target_scope(string): auto（默认）、private（授权私聊）或 group（授权群聊）。
+            target_group(string): 可选群号或群名称，仅在当前会话已获授权的群聊范围内定向检索。
         """
         blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
         if blocked is not None:
@@ -573,8 +620,13 @@ class MemoryCompanionPlugin(Star):
         raw_target_scope = kwargs.get("target_scope")
         if raw_target_scope is not None and str(raw_target_scope).strip():
             recall_kwargs["target_scope"] = str(raw_target_scope).strip()
+        raw_target_group = kwargs.get("target_group")
+        if raw_target_group is not None and str(raw_target_group).strip():
+            recall_kwargs["target_group"] = str(raw_target_group).strip()
         result = await self.service.query_for_model(event, "recall", **recall_kwargs)
         return json_dumps(result)
+
+    memory_companion_recall_tool.always_load = True
 
     @filter.llm_tool(name="memory_companion_query")
     async def memory_companion_query_tool(
@@ -801,6 +853,45 @@ class MemoryCompanionPlugin(Star):
             result = {"ok": False, "error": "memory write failed"}
         return json_dumps(result)
 
+    @filter.llm_tool(name="memory_companion_correct")
+    async def memory_companion_correct_tool(
+        self,
+        event: AstrMessageEvent,
+        mode: str = "preview",
+        instruction: str = "",
+        plan_token: str = "",
+        selected_ids: list[str] | None = None,
+    ) -> str:
+        """按用户自然语言纠正、更新或抹除已有长期记忆（两步安全闭环：先 preview 预览方案并向用户自然确认，用户同意后再传 plan_token 调用 apply 落库并自动刷新关联摘要与画像）。
+
+        Args:
+            mode(string): preview（检索匹配并生成修改预览，不改库）或 apply（用户明确同意后凭 plan_token 执行修改并级联刷新）。
+            instruction(string): 用户的自然语言纠错或近况变更描述（preview 必填，例如更正记错的偏好、搬家换工作或要求忘掉某条错误记录）。
+            plan_token(string): apply 模式必填，填入上一步 preview 返回的确认令牌。
+            selected_ids(array[string]): 可选，仅执行预览清单中用户指定的部分记忆编号。
+        """
+        blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
+        if blocked is not None:
+            return blocked
+        if not self.service.config.bool("retrieval.fuzzy_correction_enabled", True):
+            return json_dumps({"ok": False, "code": "fuzzy_correction_disabled", "error": "fuzzy correction disabled"})
+        if selected_ids is not None and (
+            not isinstance(selected_ids, list) or not all(isinstance(mid, str) for mid in selected_ids)
+        ):
+            return json_dumps({"ok": False, "code": "invalid_selected_ids", "error": "selected_ids must be a list of strings"})
+        try:
+            result = await self.service.tool_correct_memory(
+                event,
+                mode=str(mode or "preview"),
+                instruction=str(instruction or ""),
+                plan_token=str(plan_token or ""),
+                selected_ids=selected_ids,
+            )
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] 模糊纠错工具调用失败 error_type=%s", type(exc).__name__)
+            result = {"ok": False, "code": "memory_correct_failed", "error": "memory correction failed"}
+        return json_dumps(result)
+
     @filter.llm_tool(name="memory_companion_core_memory")
     async def memory_companion_core_memory_tool(
         self,
@@ -891,6 +982,56 @@ class MemoryCompanionPlugin(Star):
             logger.warning("[MemoryCompanion] 分量工具调用失败: %s", exc, exc_info=True)
             result = {"ok": False, "error": "person weight failed"}
         return json_dumps(result)
+
+    @filter.llm_tool(name="memory_companion_people")
+    async def memory_companion_people_tool(
+        self,
+        event: AstrMessageEvent,
+        action: str = "summary",
+        query: str = "",
+        user_id: str = "",
+        role: str = "",
+        filter: str = "",
+        sort: str = "",
+        limit: int = 15,
+        offset: int = 0,
+        fresh: bool = False,
+    ) -> str:
+        """查询当前群成员与熟人（仅群聊只读，不泄露私聊）。
+
+        Args:
+            action(string): summary|regulars|search|member|list。
+            query(string): 名片/昵称/别名/头衔/ID。
+            user_id(string): 精确用户ID。
+            role(string): owner|admin|staff|member。
+            filter(string): muted|titled|recent_joined|recent_active|inactive|bots|known_only。
+            sort(string): familiarity|recent_active|recent_joined|inactive|role。
+            limit(number): 上限（默认15，最大25）。
+            offset(number): 偏移（默认0）。
+            fresh(boolean): 强制刷新缓存。
+        """
+        blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
+        if blocked is not None:
+            return blocked
+        if not self.service.config.bool("memory_tools.enable_people_tool", True):
+            return json.dumps({"ok": False, "error": "people_tool_disabled"}, ensure_ascii=False, separators=(",", ":"))
+        try:
+            result = await self.service.tool_people(
+                event,
+                action=str(action or "summary"),
+                query=str(query or ""),
+                user_id=str(user_id or ""),
+                role=str(role or ""),
+                filter=str(filter or ""),
+                sort=str(sort or ""),
+                limit=int(limit or 15),
+                offset=int(offset or 0),
+                fresh=bool(fresh),
+            )
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] 群成员与熟人工具调用失败: %s", exc, exc_info=True)
+            result = {"ok": False, "error": "people_query_failed"}
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
     @filter.llm_tool(name="memory_companion_note")
     async def memory_companion_note_tool(
@@ -1059,6 +1200,14 @@ class MemoryCompanionPlugin(Star):
         self, event: AstrMessageEvent, limit: int = 20, entity_id: str = ""
     ) -> AsyncGenerator[MessageEventResult, None]:
         yield event.plain_result(await self.commands.relations(limit, entity_id))
+
+    @permission_type(PermissionType.MEMBER)
+    @mcomp.command("people", priority=10)
+    async def cmd_mcomp_people(
+        self, event: AstrMessageEvent, query: str = "", extra: str = ""
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        combined = " ".join(part for part in (query, extra) if part).strip()
+        yield event.plain_result(await self.commands.people(event, combined))
 
     @permission_type(PermissionType.ADMIN)
     @mcomp.command("threads", priority=10)

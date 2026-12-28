@@ -22,6 +22,8 @@ from .turn_signal import message_terms
 
 MEMORY_COMPANION_INJECTION_HEADER = "<MemoryCompanion-Context>"
 MEMORY_COMPANION_INJECTION_FOOTER = "</MemoryCompanion-Context>"
+
+
 MEMORY_CONTEXT_RULES_HEADER = "<MemoryCompanion-Context-Rules>"
 MEMORY_CONTEXT_RULES_FOOTER = "</MemoryCompanion-Context-Rules>"
 CORE_MEMORY_PREFIX_HEADER = "<MemoryCompanion-Core-Memory>"
@@ -317,6 +319,10 @@ class InjectionComposer:
                 MEMORY_CONTEXT_RULES_FOOTER,
             ]
         )
+        lines.insert(
+            -1,
+            "工具可用性只看本轮工具目录，旧失败记忆不得阻止调用已提供的工具。",
+        )
         return "\n".join(lines)
 
     def _core_memory_config_value(self, key: str, default: Any) -> Any:
@@ -398,6 +404,7 @@ class InjectionComposer:
         static_rules_hoisted: bool = False,
         include_current_user_message: bool = True,
         skip_empty_context: bool = False,
+        offered_tools: set[str] | list[str] | tuple[str, ...] | None = None,
     ) -> str:
         included_memory_ids = included_memory_ids if included_memory_ids is not None else []
         self.humanize_pending = []
@@ -407,6 +414,32 @@ class InjectionComposer:
             self._current_bot_energy = 0.0
         self._current_scope = clean_text(getattr(ctx, "scope", ""), 40)
         self._current_group_id = clean_text(getattr(ctx, "group_id", ""), 120)
+        self._active_offered_tools: set[str] = {
+            clean_text(name, 80) for name in (offered_tools or ()) if clean_text(name, 80)
+        }
+        # Never pass another speaker's record to the normal fact, summary,
+        # fuzzy-impression or short-reply renderers. Keep the original for refs.
+        associations = [
+            item for slot, items in slot_sections or [] if slot == "memory_association"
+            for item in items
+        ]
+        results = [
+            item for item in results or []
+            if not str(getattr(item, "reason", "")).startswith("slot=memory_association;")
+            and item not in associations
+        ]
+        if associations:
+            slot_sections = [(slot, items) for slot, items in slot_sections if slot != "memory_association"]
+        association = None
+        if associations and ctx.scope == "private":
+            candidate = associations[0]
+            metadata = self._metadata_dict(candidate.memory)
+            if (
+                self._expression_value(candidate) == "mention"
+                and self._profile_injection_decision(candidate.memory)[0]
+                and metadata.get("mention_policy") not in {"tone_only", "avoid_unless_asked"}
+            ):
+                association = candidate.memory
         results, slot_sections = self._filter_injection_results(results, slot_sections)
         core_memories = list(core_memories or [])
         has_recent_fact = bool(clean_text(recent_fact_context, 16))
@@ -414,6 +447,7 @@ class InjectionComposer:
         has_core_delta = bool(clean_text(core_memory_delta, 16))
         if (
             not results
+            and association is None
             and not core_memories
             and not has_recent_fact
             and not has_cross_window
@@ -485,6 +519,10 @@ class InjectionComposer:
                     "",
                 ]
             )
+            lines.insert(
+                -2,
+                "工具可用性只看本轮工具目录，旧失败记忆不得阻止调用已提供的工具。",
+            )
         if include_current_user_message:
             lines.extend(
                 [
@@ -504,7 +542,7 @@ class InjectionComposer:
             ]
         )
         closing_lines = ["</inner_memory_hints>", "", "</memory_companion_context>"]
-        minimum_memory_reserve = 140 if results else 0
+        minimum_memory_reserve = 280 if results else 0
         has_dynamic_fact_section = False
 
         if core_memories:
@@ -633,7 +671,7 @@ class InjectionComposer:
         fallback = ""
         if memory_lines:
             lines.extend(memory_lines)
-        else:
+        elif association is None:
             fallback = "- 记忆内容因预算不足未展开；不要据此补造事实。" if results else ""
             if not results:
                 # R11：多数轮次本来就没什么好回忆的，每轮塞一句「没检索到记忆」
@@ -665,8 +703,18 @@ class InjectionComposer:
         )
         if fuzzy_lines:
             lines.extend(fuzzy_lines)
+        if association is not None and not rest_check_hint:
+            hint = (
+                "- 匿名话题联想：其他人也曾在群里公开聊过相近话题。仅在自然类比时轻轻带过，"
+                "不要推断双方偏好相同或当作当前用户的经历，也不要透露身份、群名或原话。"
+            )
+            if len("\n".join([*lines, hint, *closing_lines])) <= inner_limit:
+                lines.append(hint)
+                included_memory_ids.append(association.id)
+                self.last_included_memory_ids.append(association.id)
         if (
             (skip_empty_context or not results)
+            and (association is None or association.id not in included_memory_ids)
             and not memory_lines
             and not fuzzy_lines
             and not has_dynamic_fact_section
@@ -684,6 +732,8 @@ class InjectionComposer:
         records.update({item.id: item for item in core_memories})
         records.update({item.id: item for item in core_memory_delta_records or []})
         records.update(fuzzy_records)
+        if association is not None:
+            records[association.id] = association
         rendered_refs: list[dict[str, Any]] = []
         for memory_id in included_memory_ids:
             record = records.get(memory_id)
@@ -1123,8 +1173,21 @@ class InjectionComposer:
             and clean_text(metadata.get("summary_perspective"), 40) == "neutral_third_person"
             and detail_schema_version > 0
         )
+        from .temporal_freshness import (
+            rewrite_aged_image_observation_text,
+            should_rewrite_rendered_image_observation,
+            temporal_staleness_guard,
+        )
+
         detail_source = content if historical_detailed else (fact_text or canonical or content)
+        if should_rewrite_rendered_image_observation(memory):
+            detail_source = rewrite_aged_image_observation_text(
+                detail_source,
+                occurred_at=clean_text(getattr(memory, "occurred_at", ""), 80),
+                created_at=clean_text(getattr(memory, "created_at", ""), 80),
+            )
         detail = self._redact_sensitive_text(clean_text(detail_source, content_limit))
+        staleness_guard = temporal_staleness_guard(memory)
         if evidence and evidence != detail and evidence not in detail and not compact and vividness == 0:
             # 模糊了的记忆不再附证据原文：证据会绕过上面的模糊化，把细节又还给模型。
             detail = clean_text(f"{detail}（证据：{evidence}）", content_limit + 120)
@@ -1201,7 +1264,9 @@ class InjectionComposer:
             if line and hesitation_text:
                 line = f"{line}（此刻心态：{hesitation_text}）"
             if line:
-                return line
+                return f"{line} {staleness_guard}" if staleness_guard else line
+        if staleness_guard:
+            parts.append(staleness_guard)
         return "- " + "；".join(part for part in parts if part)
 
     def _humanized_memory_line(
@@ -1279,6 +1344,10 @@ class InjectionComposer:
         current_scope = clean_text(getattr(self, "_current_scope", ""), 40)
         current_group = clean_text(getattr(self, "_current_group_id", ""), 120)
         if current_scope != "group" or not current_group:
+            return ""
+        if visibility == "shareable":
+            # Stable, explicitly shareable self facts are meant to be usable
+            # across windows; they must not be presented as private gossip.
             return ""
         if scope == "private" or visibility in {"private_pair", "bot_self"}:
             return "这是私聊里的事：当着这些人要不要提、要不要细说，你自己判断"
@@ -1404,8 +1473,16 @@ class InjectionComposer:
                 return cached
             memory = getattr(item, "memory", None)
             expression = self._expression_value(item)
+            offered_conflict = (
+                self._detect_offered_tool_conflict(memory, self._active_offered_tools)
+                if getattr(self, "_active_offered_tools", None)
+                else None
+            )
             allowed, reason = self._profile_injection_decision(memory)
-            if not allowed:
+            if offered_conflict is not None:
+                suffix = f":{','.join(offered_conflict[:4])}" if offered_conflict else ""
+                result = (False, f"injection_omitted:offered_tools_conflict_suppressed{suffix}", expression)
+            elif not allowed:
                 result = (False, f"injection_omitted:{reason}", expression)
             elif expression == "uncertain":
                 if humanize_uncertain:
@@ -1513,6 +1590,48 @@ class InjectionComposer:
         text = labeled_value.sub(lambda match: f"{match.group(1)}[已隐藏]", text)
         return adjacent_code.sub(lambda match: f"{match.group(1)}[已隐藏]", text)
 
+    @classmethod
+    def _detect_offered_tool_conflict(
+        cls,
+        memory: Any,
+        offered_tools: set[str],
+    ) -> list[str] | None:
+        """Return matched active tool names (or [] for generic conflict) if memory claims tool unavailability.
+
+        Strictly driven by structured conflict metadata (``affected_tools``,
+        ``transient_tool_failure``, ``tool_availability_claim``) from the
+        summarizer or Health Clinic offline probe (zero keyword regexes and
+        never blindly suppresses ordinary memories that happen to mention a
+        tool word like ``schedule`` / ``weather`` / ``poke``).
+        """
+        if not offered_tools:
+            return None
+        meta = cls._metadata_dict(memory)
+        offered_lower_map = {
+            clean_text(name, 80).lower(): clean_text(name, 80)
+            for name in offered_tools
+            if clean_text(name, 80)
+        }
+        if not offered_lower_map:
+            return None
+        affected_raw = meta.get("affected_tools")
+        cleaned_affected = [
+            clean_text(t, 80) for t in affected_raw if clean_text(t, 80)
+        ] if isinstance(affected_raw, list) else []
+        if cleaned_affected:
+            matched_structured = [
+                offered_lower_map[t.lower()]
+                for t in cleaned_affected
+                if t.lower() in offered_lower_map
+            ]
+            if matched_structured:
+                return list(dict.fromkeys(matched_structured))[:4]
+            # Affected tools were explicitly identified and none are currently offered.
+            return None
+        if meta.get("transient_tool_failure") is True or meta.get("tool_availability_claim") is True:
+            return []
+        return None
+
     @staticmethod
     def _metadata_dict(memory: Any) -> dict[str, Any]:
         metadata = getattr(memory, "metadata", {})
@@ -1587,6 +1706,10 @@ class InjectionComposer:
         metadata = InjectionComposer._metadata_dict(memory)
 
         memory_type = clean_text(memory.memory_type, 80).lower()
+        from .temporal_freshness import is_forbidden_open_loop_type
+
+        if is_forbidden_open_loop_type(memory_type):
+            return "stable_facts" if memory_type == "user_profile" else "other_memory"
         # Group summaries use an observer voice while covering many participants.
         # Keep them available as context without turning them into the Bot's own
         # continuity or an unresolved personal promise.
@@ -1731,10 +1854,10 @@ class InjectionComposer:
             elif any(kw in mood_lower for kw in ("开心", "愉快", "兴奋", "高涨", "好心情")):
                 hints.append("你此刻心情不错；记忆可以更活泼地融入，用轻松的方式提起共同经历。")
             elif any(kw in mood_lower for kw in ("难过", "伤心", "低气压", "emo", "郁")):
-                hints.append("你此刻情绪偏低；如果记忆中有温暖、被关心的经历，可以自然用它来安惑自己，但不要强行翻沉重旧事。")
+                hints.append("你此刻情绪偏低；如果记忆中有温暖、被关心的经历，可以自然用它来安慰自己，但不要强行翻沉重旧事。")
             elif any(kw in mood_lower for kw in ("生气", "愤怒", "不爽", "烦")):
                 hints.append("你此刻情绪不太稳定；记忆只用来理解关系脉络，不要在情绪上头时翻敏感旧事。")
-            elif any(kw in mood_lower for kw in ("平静", "平稳", " neutral", "淡定")):
+            elif any(kw in mood_lower for kw in ("平静", "平稳", "neutral", "淡定")):
                 pass  # 平稳状态不需要额外提示
         if companion_bot_energy > 0 and companion_bot_energy < 30:
             hints.append("你此刻心理能量很低；记忆注入以最少必要为主，优先用语气底色而非明说来减轻认知负担。")

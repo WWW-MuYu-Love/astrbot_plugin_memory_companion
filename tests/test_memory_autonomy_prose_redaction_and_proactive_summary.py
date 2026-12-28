@@ -44,7 +44,7 @@ from astrbot_plugin_memory_companion.core.service import MemoryCompanionService
 from astrbot_plugin_memory_companion.core.store import MemoryStore
 from astrbot_plugin_memory_companion.core.summarizer import MemorySummarizer
 from astrbot_plugin_memory_companion.core.turn_signal import (
-    AFFECTION_TARGETS,
+    EmbeddingTonePrototypes,
     analyze_turn_signal,
 )
 from astrbot_plugin_memory_companion.unified_profile_contract import (
@@ -179,28 +179,25 @@ class HotPathRegexGatingTests(unittest.IsolatedAsyncioTestCase):
 
 class TurnSignalAndDeadCodeCleanupTests(unittest.TestCase):
     def test_zero_hardcoded_persona_names_and_dynamic_role_aliases(self) -> None:
-        expected_generic_targets = {
-            "你",
-            "你呀",
-            "你哦",
-            "宝宝",
-            "宝贝",
-            "老婆",
-            "姐姐",
-            "妹妹",
-            "头",
-            "脑袋",
-        }
-        self.assertEqual(expected_generic_targets, AFFECTION_TARGETS)
+        from astrbot_plugin_memory_companion.core import turn_signal
 
-        # Without role_aliases, a custom role nickname is not hardcoded as affection_only.
+        # PR-MC1 zero-lexicon guarantee: no hardcoded AFFECTION_TARGETS CJK wordlist.
+        self.assertFalse(hasattr(turn_signal, "AFFECTION_TARGETS"))
+
+        # Without a semantic bundle or embedding prototype, plain text stays neutral.
         sig_without = analyze_turn_signal("摸摸小晴")
         self.assertNotEqual("affection", sig_without.kind)
 
-        # Passing active role_aliases dynamically classifies affection turns.
-        sig_with = analyze_turn_signal("摸摸小晴", role_aliases=["小晴", "晴晴"])
-        self.assertEqual("affection", sig_with.kind)
-        self.assertTrue(sig_with.low_information)
+        # Tone & intimacy are routed via Laya bundle or embedding prototypes (not wordlists).
+        proto = EmbeddingTonePrototypes({"warm": [1.0, 0.0]}, min_similarity=0.5)
+        sig_with = analyze_turn_signal(
+            "摸摸小晴",
+            role_aliases=["小晴", "晴晴"],
+            query_vector=[0.99, 0.05],
+            tone_prototypes=proto,
+        )
+        self.assertEqual("warm", sig_with.emotional_tone)
+        self.assertEqual("embedding_prototypes", sig_with.signal_source)
 
     def test_optional_laya_turn_bundle_controls_turn_signal_cleanly(self) -> None:
         # Passing memory_recall_need="none" must only pass through the hint and NEVER
@@ -645,25 +642,36 @@ class CredentialRedactorAndPortraitAutonomyTests(unittest.IsolatedAsyncioTestCas
                     scope="private",
                     purpose="adapt_for_subject",
                 )
-                # Private owner with override ON recalls low/sensitive facts and locks explicit high.
+                # Private owner with override ON recalls low/sensitive/high non-redline facts
+                # (fixing the historical double-lock where sensitivity="high" stayed permanently hidden).
                 res_opt_in = await opt_in_svc.read_summary(read_req)
                 self.assertTrue(res_opt_in["ok"], res_opt_in)
-                self.assertEqual("sensitive", res_opt_in["decision"]["max_sensitivity"])
+                self.assertEqual("high", res_opt_in["decision"]["max_sensitivity"])
                 recalled = {item["summary"] for item in res_opt_in["items"]}
                 self.assertTrue(any("青霉素" in s for s in recalled), recalled)
                 self.assertTrue(any("花生过敏" in s for s in recalled), recalled)
                 self.assertTrue(any("上海静安区" in s for s in recalled), recalled)
 
-                # Explicit sensitivity="high" (even without credential redline tokens) MUST be
-                # rejected uniformly across portrait_access_decision, cross_scene_whitelisted_fact,
-                # and store.portrait_summary while sensitivity="sensitive" is allowed for private owner.
-                self.assertFalse(
+                # Explicit sensitivity="high" non-redline personal facts are unlocked ONLY for the
+                # private owner (explicit private target_scope), while credentials/crisis stay blocked.
+                self.assertTrue(
                     cross_scene_whitelisted_fact(
                         dimension="medical",
                         claim_summary="不愿公开的深层个人隐私经历",
                         sensitivity="high",
                         source_scope="private",
                         target_scope="private",
+                        llm_cross_scene_safe=True,
+                        portrait_allow_owner_sensitivity_override=True,
+                    )
+                )
+                self.assertFalse(
+                    cross_scene_whitelisted_fact(
+                        dimension="medical",
+                        claim_summary="不愿公开的深层个人隐私经历",
+                        sensitivity="high",
+                        source_scope="private",
+                        target_scope="group:qq:999",
                         llm_cross_scene_safe=True,
                         portrait_allow_owner_sensitivity_override=True,
                     )
@@ -716,7 +724,7 @@ class CredentialRedactorAndPortraitAutonomyTests(unittest.IsolatedAsyncioTestCas
                 res_after_high = await opt_in_svc.read_summary(read_req)
                 recalled_after = {item["summary"] for item in res_after_high["items"]}
                 self.assertTrue(any("海鲜" in s for s in recalled_after), recalled_after)
-                self.assertFalse(any("创伤倾向" in s for s in recalled_after), recalled_after)
+                self.assertTrue(any("创伤倾向" in s for s in recalled_after), recalled_after)
 
                 # Turning override OFF (default_svc, low_only=True) stays fail-closed even for
                 # rows previously written under opt-in override.
@@ -829,6 +837,59 @@ class CredentialRedactorAndPortraitAutonomyTests(unittest.IsolatedAsyncioTestCas
 
 
 class ProactiveMessageSummaryVisibilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_companion_bot_alias_scopes_new_memories_and_timeline_to_one_instance(self) -> None:
+        derived = "bot-" + "a" * 32
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ExitStack() as cleanup:
+            service = MemoryCompanionService(
+                context=None,
+                config={
+                    "identity": {"companion_bot_aliases": json.dumps({"电报一": {derived: "real_bot"}})},
+                    "retrieval": {"embedding_enabled": False},
+                    "source_semantic": {"enabled": False},
+                },
+                plugin_root=ROOT,
+                data_dir=Path(tmp),
+            )
+            cleanup.callback(service.close)
+            service._schedule_memory_embedding = lambda *a, **k: None
+            bridge = MemoryCompanionBridge(service)
+            source = "astrbot_plugin_private_companion"
+            for i, (instance, plugin, owner, expected) in enumerate((
+                ("电报一", source, derived, "real_bot"),
+                ("电报一", source, "电报一", "real_bot"),
+                ("电报二", source, derived, derived),
+                ("电报一", "another_plugin", derived, derived),
+                ("电报一", source, "other_bot", derived),
+            )):
+                session_id = f"{instance}:FriendMessage:u{i}"
+                mid = await bridge.record_event(
+                    content=f"第 {i} 条共同经历",
+                    memory_type="shared_experience",
+                    platform=instance,
+                    scope="private",
+                    session_id=session_id,
+                    subject={"kind": "bot", "id": derived},
+                    metadata={"owner_bot_id": owner, "bot_id": derived, "persona_id": "p"},
+                    source_plugin=plugin,
+                )
+                row = service.store._conn.execute(
+                    "SELECT owner_bot_id,subject_id,metadata FROM memories WHERE id=?", (mid,)
+                ).fetchone()
+                self.assertEqual((expected, expected), tuple(row)[:2])
+                timeline = service.store._conn.execute(
+                    "SELECT subject_id, metadata FROM timeline WHERE session_id=?", (session_id,)
+                ).fetchone()
+                self.assertEqual(expected, timeline["subject_id"])
+                self.assertEqual(expected, json.loads(timeline["metadata"])["bot_id"])
+                if expected == "real_bot":
+                    self.assertEqual(derived, json.loads(row["metadata"])["companion_original_bot_id"])
+
+    def test_source_semantic_dimension_slider_matches_backend(self) -> None:
+        schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        dimensions = schema["source_semantic"]["items"]["dimensions"]
+        self.assertEqual(65536, dimensions["max"])
+        self.assertEqual(dimensions["max"], dimensions["slider"]["max"])
+
     async def test_verified_chat_window_proactive_message_joins_summary_batch_idempotently(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ExitStack() as cleanup:
             service = MemoryCompanionService(
